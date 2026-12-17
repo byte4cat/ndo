@@ -1,0 +1,28 @@
+version: "2"
+
+linters:
+  enable:
+    - errorlint
+    - exhaustive
+    - misspell
+    - nolintlint
+    - unconvert
+  settings:
+    exhaustive:
+      # A default case that returns an error counts as handling the rest.
+      default-signifies-exhaustive: false
+  exclusions:
+    presets:
+      # Printing to stdout/stderr does not check every fmt.Fprint* error.
+      - std-error-handling
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    gofmt:
+      simplify: true
+    goimports:
+      local-prefixes:
+        - github.com/byte4cat/ndo

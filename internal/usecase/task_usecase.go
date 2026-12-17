@@ -1,0 +1,486 @@
+package usecase
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/byte4cat/ndo/internal/domain"
+)
+
+// AddTarget is the list a new task goes to.
+type AddTarget int
+
+const (
+	// AddTarget_Default is the current project, shared by all branches, or
+	// the inbox outside a repository.
+	AddTarget_Default AddTarget = iota
+	// AddTarget_Branch is the current project, only on the current branch.
+	AddTarget_Branch
+	// AddTarget_Inbox is the personal inbox.
+	AddTarget_Inbox
+)
+
+// ListScope is which lists a listing covers.
+type ListScope int
+
+const (
+	// ListScope_Current is the current project, or the inbox outside a repository.
+	ListScope_Current ListScope = iota
+	// ListScope_Inbox is the personal inbox.
+	ListScope_Inbox
+	// ListScope_Everywhere is every project and the inbox.
+	ListScope_Everywhere
+)
+
+// AddInput describes a task to add.
+type AddInput struct {
+	Dir    string
+	Text   string
+	Target AddTarget
+	Actor  domain.Actor
+	Now    time.Time
+}
+
+// ListInput describes a listing.
+type ListInput struct {
+	Dir         string
+	Scope       ListScope
+	AllBranches bool
+	IncludeDone bool
+}
+
+// TaskGroup is the tasks of one list.
+type TaskGroup struct {
+	IsInbox bool
+	Project domain.Project // when !IsInbox; ID is empty if not created yet
+	Tasks   []domain.Task
+}
+
+// ListPlace is where a listing's tasks come from. The values are part of
+// the JSON output (`scope`), so they are only ever added.
+type ListPlace string
+
+const (
+	// ListPlace_Project is the current repository's project.
+	ListPlace_Project ListPlace = "project"
+	// ListPlace_Untracked is a repository that has no project yet: nothing
+	// was added to it, or it has no commits.
+	ListPlace_Untracked ListPlace = "untracked"
+	// ListPlace_Inbox is the personal inbox, asked for or outside a repository.
+	ListPlace_Inbox ListPlace = "inbox"
+	// ListPlace_Everywhere is every project and the inbox.
+	ListPlace_Everywhere ListPlace = "everywhere"
+)
+
+// ListResult is a listing.
+type ListResult struct {
+	Place ListPlace
+	// CurrentProject is the project listed for ListPlace_Project; empty ID
+	// otherwise.
+	CurrentProject domain.Project
+	// CurrentBranch is the checked-out branch for ListPlace_Project and
+	// ListPlace_Untracked; Branch_Shared when detached or not in a repository.
+	CurrentBranch domain.Branch
+	Groups        []TaskGroup
+	// StaleBranches are branches of the current project that have pending
+	// tasks but no longer exist in the repository.
+	StaleBranches []domain.Branch
+}
+
+// TaskUsecase adds, lists and changes tasks.
+type TaskUsecase struct {
+	tx      domain.Transactor
+	tasks   domain.TaskRepository
+	git     domain.Git
+	locator locator
+}
+
+// NewTaskUsecase returns a TaskUsecase.
+func NewTaskUsecase(
+	tx domain.Transactor,
+	tasks domain.TaskRepository,
+	projects domain.ProjectRepository,
+	git domain.Git,
+) *TaskUsecase {
+	return &TaskUsecase{
+		tx:      tx,
+		tasks:   tasks,
+		git:     git,
+		locator: locator{git: git, projects: projects},
+	}
+}
+
+// Add creates a pending task and gives it the next task number.
+func (u *TaskUsecase) Add(ctx context.Context, in AddInput) (domain.Task, error) {
+	text := strings.TrimSpace(in.Text)
+	if text == "" {
+		return domain.Task{}, fmt.Errorf("%w: the task text is empty", domain.ErrInvalidInput)
+	}
+	id, err := domain.NewTaskID()
+	if err != nil {
+		return domain.Task{}, err
+	}
+	task := domain.Task{
+		ID:        id,
+		Text:      text,
+		Actor:     in.Actor,
+		CreatedAt: in.Now,
+	}
+
+	var checkout domain.Checkout
+	inRepo := false
+	if in.Target != AddTarget_Inbox {
+		if checkout, inRepo, err = u.locator.inspect(ctx, in.Dir); err != nil {
+			return domain.Task{}, err
+		}
+	}
+	switch in.Target {
+	case AddTarget_Inbox, AddTarget_Default:
+	case AddTarget_Branch:
+		if !inRepo {
+			return domain.Task{}, fmt.Errorf("--branch: %s: %w", in.Dir, domain.ErrNotRepository)
+		}
+		if checkout.IsDetached() {
+			return domain.Task{}, fmt.Errorf("--branch: %w; check out a branch or add a shared task", domain.ErrDetachedHead)
+		}
+		task.Branch = checkout.Branch
+	default:
+		return domain.Task{}, fmt.Errorf("unknown add target %d", in.Target)
+	}
+
+	err = u.tx.WithinTx(ctx, func(ctx context.Context) error {
+		if inRepo {
+			project, err := u.locator.findOrCreate(ctx, checkout, in.Now)
+			if err != nil {
+				return err
+			}
+			task.ProjectID = project.ID
+		}
+		shortID, err := nextShortID(ctx, u.tasks)
+		if err != nil {
+			return err
+		}
+		task.ShortID = shortID
+		return u.tasks.Create(ctx, task)
+	})
+	if err != nil {
+		return domain.Task{}, err
+	}
+	return task, nil
+}
+
+// List returns the tasks in scope without changing task numbers; programs
+// call it on every turn, so the numbers people see must not move.
+func (u *TaskUsecase) List(ctx context.Context, in ListInput) (ListResult, error) {
+	return u.list(ctx, in, func(ctx context.Context, fn func(context.Context) error) error { return fn(ctx) })
+}
+
+// ListRenumbered numbers the pending tasks 1..n by creation time, as a person
+// listing them expects, then returns the tasks in scope.
+func (u *TaskUsecase) ListRenumbered(ctx context.Context, in ListInput) (ListResult, error) {
+	return u.list(ctx, in, func(ctx context.Context, fn func(context.Context) error) error {
+		return u.tx.WithinTx(ctx, func(ctx context.Context) error {
+			if err := u.tasks.Renumber(ctx); err != nil {
+				return err
+			}
+			return fn(ctx)
+		})
+	})
+}
+
+func (u *TaskUsecase) list(
+	ctx context.Context,
+	in ListInput,
+	run func(ctx context.Context, fn func(context.Context) error) error,
+) (ListResult, error) {
+	switch in.Scope {
+	case ListScope_Everywhere:
+		var result ListResult
+		err := run(ctx, func(ctx context.Context) error {
+			var err error
+			result, err = u.listEverywhere(ctx, in)
+			return err
+		})
+		return result, err
+	case ListScope_Inbox:
+		return u.listInbox(ctx, in, run)
+	case ListScope_Current:
+		checkout, inRepo, err := u.locator.inspect(ctx, in.Dir)
+		if err != nil {
+			return ListResult{}, err
+		}
+		if !inRepo {
+			return u.listInbox(ctx, in, run)
+		}
+		return u.listCurrent(ctx, in, checkout, run)
+	default:
+		return ListResult{}, fmt.Errorf("unknown list scope %d", in.Scope)
+	}
+}
+
+func (u *TaskUsecase) listInbox(
+	ctx context.Context,
+	in ListInput,
+	run func(ctx context.Context, fn func(context.Context) error) error,
+) (ListResult, error) {
+	var group TaskGroup
+	err := run(ctx, func(ctx context.Context) error {
+		tasks, err := u.tasks.List(ctx, domain.TaskQuery{
+			ProjectID: domain.ProjectID_Inbox, AllBranches: true, IncludeDone: in.IncludeDone,
+		})
+		group = TaskGroup{IsInbox: true, Tasks: tasks}
+		return err
+	})
+	if err != nil {
+		return ListResult{}, err
+	}
+	return ListResult{Place: ListPlace_Inbox, Groups: []TaskGroup{group}}, nil
+}
+
+func (u *TaskUsecase) listCurrent(
+	ctx context.Context,
+	in ListInput,
+	checkout domain.Checkout,
+	run func(ctx context.Context, fn func(context.Context) error) error,
+) (ListResult, error) {
+	project, err := u.currentProject(ctx, checkout)
+	if err != nil {
+		return ListResult{}, err
+	}
+	group := TaskGroup{Project: project}
+	err = run(ctx, func(ctx context.Context) error {
+		if project.ID == domain.ProjectID_Inbox {
+			// Not created yet, so it has no tasks.
+			return nil
+		}
+		tasks, err := u.tasks.List(ctx, domain.TaskQuery{
+			ProjectID: project.ID, AllBranches: in.AllBranches, Branch: checkout.Branch, IncludeDone: in.IncludeDone,
+		})
+		group.Tasks = tasks
+		return err
+	})
+	if err != nil {
+		return ListResult{}, err
+	}
+	stale, err := u.staleBranches(ctx, checkout, project.ID)
+	if err != nil {
+		return ListResult{}, err
+	}
+	result := ListResult{
+		Place:         ListPlace_Untracked,
+		CurrentBranch: checkout.Branch,
+		Groups:        []TaskGroup{group},
+		StaleBranches: stale,
+	}
+	if project.ID != domain.ProjectID_Inbox {
+		result.Place, result.CurrentProject = ListPlace_Project, project
+	}
+	return result, nil
+}
+
+// currentProject returns the checkout's project, or an unsaved one (empty ID)
+// when no task has been added to it yet.
+func (u *TaskUsecase) currentProject(ctx context.Context, checkout domain.Checkout) (domain.Project, error) {
+	project, err := u.locator.find(ctx, checkout)
+	if errors.Is(err, domain.ErrNotFound) || errors.Is(err, domain.ErrNoCommits) {
+		return unsavedProject(checkout), nil
+	}
+	if err != nil {
+		return domain.Project{}, err
+	}
+	if project.Path == checkout.MainPath && project.RemoteURL == checkout.RemoteURL {
+		return project, nil
+	}
+	err = u.tx.WithinTx(ctx, func(ctx context.Context) error {
+		project, err = u.locator.refresh(ctx, project, checkout)
+		return err
+	})
+	return project, err
+}
+
+func (u *TaskUsecase) listEverywhere(ctx context.Context, in ListInput) (ListResult, error) {
+	tasks, err := u.tasks.List(ctx, domain.TaskQuery{AllProjects: true, AllBranches: true, IncludeDone: in.IncludeDone})
+	if err != nil {
+		return ListResult{}, err
+	}
+	projects, err := u.locator.projects.List(ctx)
+	if err != nil {
+		return ListResult{}, err
+	}
+	byProject := map[domain.ProjectID][]domain.Task{}
+	for _, t := range tasks {
+		byProject[t.ProjectID] = append(byProject[t.ProjectID], t)
+	}
+	var groups []TaskGroup
+	for _, p := range projects {
+		if len(byProject[p.ID]) > 0 {
+			groups = append(groups, TaskGroup{Project: p, Tasks: byProject[p.ID]})
+		}
+	}
+	if inbox := byProject[domain.ProjectID_Inbox]; len(inbox) > 0 {
+		groups = append(groups, TaskGroup{IsInbox: true, Tasks: inbox})
+	}
+	return ListResult{Place: ListPlace_Everywhere, Groups: groups}, nil
+}
+
+func (u *TaskUsecase) staleBranches(ctx context.Context, checkout domain.Checkout, projectID domain.ProjectID) ([]domain.Branch, error) {
+	if projectID == domain.ProjectID_Inbox {
+		return nil, nil
+	}
+	used, err := u.tasks.PendingBranches(ctx, projectID)
+	if err != nil || len(used) == 0 {
+		return nil, err
+	}
+	existing, err := u.git.LocalBranches(ctx, checkout.Dir)
+	if err != nil {
+		return nil, fmt.Errorf("list branches of %s: %w", checkout.Dir, err)
+	}
+	var stale []domain.Branch
+	for _, b := range used {
+		if !slices.Contains(existing, b) {
+			stale = append(stale, b)
+		}
+	}
+	return stale, nil
+}
+
+// Done completes the referenced tasks. They keep their numbers until the
+// next listing, so they can still be undone by number.
+func (u *TaskUsecase) Done(ctx context.Context, refs []string, now time.Time) ([]domain.Task, error) {
+	return u.updateEach(ctx, refs, func(ctx context.Context, t domain.Task) (domain.Task, error) {
+		if !t.IsDone() {
+			t.DoneAt = now
+		}
+		return t, nil
+	})
+}
+
+// Undo makes the referenced tasks pending again.
+func (u *TaskUsecase) Undo(ctx context.Context, refs []string) ([]domain.Task, error) {
+	return u.updateEach(ctx, refs, func(ctx context.Context, t domain.Task) (domain.Task, error) {
+		return reopen(ctx, u.tasks, t)
+	})
+}
+
+// reopen makes a task pending, giving it a number if it lost its own.
+func reopen(ctx context.Context, tasks domain.TaskRepository, t domain.Task) (domain.Task, error) {
+	if !t.IsDone() {
+		return t, nil
+	}
+	t.DoneAt = time.Time{}
+	if t.ShortID == 0 {
+		shortID, err := nextShortID(ctx, tasks)
+		if err != nil {
+			return domain.Task{}, err
+		}
+		t.ShortID = shortID
+	}
+	return t, nil
+}
+
+// Remove deletes the referenced tasks.
+func (u *TaskUsecase) Remove(ctx context.Context, refs []string) ([]domain.Task, error) {
+	var removed []domain.Task
+	err := u.tx.WithinTx(ctx, func(ctx context.Context) error {
+		found, err := resolveTasks(ctx, u.tasks, refs)
+		if err != nil {
+			return err
+		}
+		for _, t := range found {
+			if err := u.tasks.Delete(ctx, t.ID); err != nil {
+				return err
+			}
+		}
+		removed = found
+		return nil
+	})
+	return removed, err
+}
+
+func (u *TaskUsecase) updateEach(
+	ctx context.Context,
+	refs []string,
+	change func(context.Context, domain.Task) (domain.Task, error),
+) ([]domain.Task, error) {
+	var updated []domain.Task
+	err := u.tx.WithinTx(ctx, func(ctx context.Context) error {
+		found, err := resolveTasks(ctx, u.tasks, refs)
+		if err != nil {
+			return err
+		}
+		for _, t := range found {
+			changed, err := change(ctx, t)
+			if err != nil {
+				return err
+			}
+			if changed != t {
+				if err := u.tasks.Update(ctx, changed); err != nil {
+					return err
+				}
+			}
+			updated = append(updated, changed)
+		}
+		return nil
+	})
+	return updated, err
+}
+
+// ShareBranch makes the current project's tasks on branch visible on every branch.
+func (u *TaskUsecase) ShareBranch(ctx context.Context, dir, branch string) ([]domain.Task, error) {
+	return u.eachOnBranch(ctx, dir, branch, func(ctx context.Context, t domain.Task) (domain.Task, error) {
+		t.Branch = domain.Branch_Shared
+		return t, u.tasks.Update(ctx, t)
+	})
+}
+
+// DropBranch deletes the current project's tasks on branch, done or not.
+func (u *TaskUsecase) DropBranch(ctx context.Context, dir, branch string) ([]domain.Task, error) {
+	return u.eachOnBranch(ctx, dir, branch, func(ctx context.Context, t domain.Task) (domain.Task, error) {
+		return t, u.tasks.Delete(ctx, t.ID)
+	})
+}
+
+func (u *TaskUsecase) eachOnBranch(
+	ctx context.Context,
+	dir, branchName string,
+	apply func(context.Context, domain.Task) (domain.Task, error),
+) ([]domain.Task, error) {
+	branch, err := validateBranchName(branchName)
+	if err != nil {
+		return nil, err
+	}
+	checkout, err := u.locator.inspectRepo(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	var affected []domain.Task
+	err = u.tx.WithinTx(ctx, func(ctx context.Context) error {
+		project, err := u.locator.find(ctx, checkout)
+		if errors.Is(err, domain.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		tasks, err := u.tasks.List(ctx, domain.TaskQuery{ProjectID: project.ID, AllBranches: true, IncludeDone: true})
+		if err != nil {
+			return err
+		}
+		for _, t := range tasks {
+			if t.Branch != branch {
+				continue
+			}
+			changed, err := apply(ctx, t)
+			if err != nil {
+				return err
+			}
+			affected = append(affected, changed)
+		}
+		return nil
+	})
+	return affected, err
+}

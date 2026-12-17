@@ -1,0 +1,281 @@
+package cmd
+
+import (
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/byte4cat/ndo/internal/domain"
+	"github.com/byte4cat/ndo/internal/usecase"
+)
+
+// The JSON views below are a contract with programs (the Claude Code mod):
+// fields may be added, never renamed or removed.
+
+type taskView struct {
+	ID        string     `json:"id"`
+	ProjectID *string    `json:"projectId"` // null for the inbox
+	Branch    *string    `json:"branch"`    // null when shared by every branch
+	Text      string     `json:"text"`
+	Actor     string     `json:"actor"`
+	CreatedAt time.Time  `json:"createdAt"`
+	DoneAt    *time.Time `json:"doneAt"` // null while pending
+}
+
+type projectView struct {
+	ID           string  `json:"id"`
+	Name         string  `json:"name"`
+	RootCommit   *string `json:"rootCommit"` // null for a split project
+	RemoteURL    *string `json:"remoteUrl"`
+	Path         string  `json:"path"`
+	PendingCount *int    `json:"pendingCount,omitempty"`
+}
+
+type singleTaskView struct {
+	Task taskView `json:"task"`
+}
+
+type tasksView struct {
+	Tasks []taskView `json:"tasks"`
+}
+
+type listView struct {
+	Tasks []taskView `json:"tasks"`
+	// Projects are the projects the tasks belong to.
+	Projects      []projectView `json:"projects"`
+	StaleBranches []string      `json:"staleBranches"`
+	// Scope is where the tasks come from: project, untracked, inbox or everywhere.
+	Scope string `json:"scope"`
+	// CurrentProject is the listed project; null unless scope is project.
+	CurrentProject *projectView `json:"currentProject"`
+	// CurrentBranch is the checked-out branch for project and untracked;
+	// null when detached or outside a repository.
+	CurrentBranch *string `json:"currentBranch"`
+}
+
+type projectsView struct {
+	Projects     []projectView `json:"projects"`
+	InboxPending int           `json:"inboxPendingCount"`
+}
+
+type relinkView struct {
+	Project       projectView  `json:"project"`
+	MergedProject *projectView `json:"mergedProject"`
+	MovedTasks    int          `json:"movedTasks"`
+	// LinkedByConfig is true when the checkout was linked through git config
+	// instead of by root commit; nothing is merged then.
+	LinkedByConfig bool `json:"linkedByConfig"`
+}
+
+type singleProjectView struct {
+	Project projectView `json:"project"`
+}
+
+type editView struct {
+	Added   []taskView `json:"added"`
+	Updated []taskView `json:"updated"`
+	Removed []taskView `json:"removed"`
+	Skipped []taskView `json:"skipped"`
+}
+
+type backupView struct {
+	Path string `json:"path"`
+}
+
+func optional(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+func newTaskView(t domain.Task) taskView {
+	v := taskView{
+		ID:        string(t.ID),
+		ProjectID: optional(string(t.ProjectID)),
+		Branch:    optional(string(t.Branch)),
+		Text:      t.Text,
+		Actor:     string(t.Actor),
+		CreatedAt: t.CreatedAt.UTC(),
+	}
+	if t.IsDone() {
+		doneAt := t.DoneAt.UTC()
+		v.DoneAt = &doneAt
+	}
+	return v
+}
+
+func newTaskViews(tasks []domain.Task) []taskView {
+	views := make([]taskView, 0, len(tasks))
+	for _, t := range tasks {
+		views = append(views, newTaskView(t))
+	}
+	return views
+}
+
+func newProjectView(p domain.Project) projectView {
+	return projectView{
+		ID:         string(p.ID),
+		Name:       p.Name(),
+		RootCommit: optional(p.RootCommit),
+		RemoteURL:  optional(p.RemoteURL),
+		Path:       p.Path,
+	}
+}
+
+func newListView(result usecase.ListResult) listView {
+	v := listView{
+		Tasks:         []taskView{},
+		Projects:      []projectView{},
+		StaleBranches: []string{},
+		Scope:         string(result.Place),
+		CurrentBranch: optional(string(result.CurrentBranch)),
+	}
+	if result.CurrentProject.ID != domain.ProjectID_Inbox {
+		current := newProjectView(result.CurrentProject)
+		v.CurrentProject = &current
+	}
+	for _, g := range result.Groups {
+		if !g.IsInbox && g.Project.ID != domain.ProjectID_Inbox {
+			v.Projects = append(v.Projects, newProjectView(g.Project))
+		}
+		v.Tasks = append(v.Tasks, newTaskViews(g.Tasks)...)
+	}
+	for _, b := range result.StaleBranches {
+		v.StaleBranches = append(v.StaleBranches, string(b))
+	}
+	return v
+}
+
+func (a *app) printJSON(v any) error {
+	enc := json.NewEncoder(a.deps.Stdout)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return fmt.Errorf("write JSON: %w", err)
+	}
+	return nil
+}
+
+func (a *app) printf(format string, args ...any) {
+	fmt.Fprintf(a.deps.Stdout, format, args...)
+}
+
+func (a *app) warnf(format string, args ...any) {
+	fmt.Fprintf(a.deps.Stderr, "ndo: "+format+"\n", args...)
+}
+
+// taskLabel is how a single task is named in messages: its number, or the
+// start of its id when it has none.
+func taskLabel(t domain.Task) string {
+	if t.ShortID != 0 {
+		return strconv.Itoa(int(t.ShortID))
+	}
+	return string(t.ID[:8])
+}
+
+func (a *app) printTask(t domain.Task, verb string) error {
+	if a.flags.json {
+		return a.printJSON(singleTaskView{Task: newTaskView(t)})
+	}
+	a.printf("%s %s: %s%s\n", verb, taskLabel(t), t.Text, taskTags(t))
+	return nil
+}
+
+func (a *app) printTasks(tasks []domain.Task, verb string) error {
+	if a.flags.json {
+		return a.printJSON(tasksView{Tasks: newTaskViews(tasks)})
+	}
+	for _, t := range tasks {
+		a.printf("%s %s: %s\n", verb, taskLabel(t), t.Text)
+	}
+	return nil
+}
+
+// taskTags marks the branch of a branch-only task and tasks an agent created.
+func taskTags(t domain.Task) string {
+	var tags []string
+	if !t.Branch.IsShared() {
+		tags = append(tags, "@"+string(t.Branch))
+	}
+	if t.Actor == domain.Actor_Agent {
+		tags = append(tags, "(agent)")
+	}
+	if len(tags) == 0 {
+		return ""
+	}
+	return "  " + strings.Join(tags, " ")
+}
+
+func (a *app) printListText(result usecase.ListResult) {
+	for i, g := range result.Groups {
+		if i > 0 {
+			a.printf("\n")
+		}
+		a.printf("%s\n", groupTitle(g))
+		if len(g.Tasks) == 0 {
+			a.printf("  no tasks\n")
+			continue
+		}
+		width := 1
+		for _, t := range g.Tasks {
+			width = max(width, len(strconv.Itoa(int(t.ShortID))))
+		}
+		for _, t := range g.Tasks {
+			mark := ""
+			switch {
+			case t.IsDone():
+				mark = "✓"
+			case t.ShortID != 0:
+				mark = strconv.Itoa(int(t.ShortID))
+			}
+			a.printf("  %*s  %s%s\n", width, mark, t.Text, taskTags(t))
+		}
+	}
+	if len(result.Groups) == 0 {
+		a.printf("no tasks\n")
+	}
+}
+
+func groupTitle(g usecase.TaskGroup) string {
+	if g.IsInbox {
+		return "inbox"
+	}
+	return g.Project.Name()
+}
+
+func (a *app) printStaleBranches(branches []domain.Branch) {
+	for _, b := range branches {
+		a.warnf("branch %q no longer exists but has pending tasks; "+
+			"run `ndo branch share %s` to share them with every branch or `ndo branch drop %s` to delete them",
+			b, b, b)
+	}
+}
+
+func (a *app) printProjects(list usecase.ProjectList) error {
+	if a.flags.json {
+		v := projectsView{Projects: []projectView{}, InboxPending: list.InboxPending}
+		for _, s := range list.Projects {
+			pv := newProjectView(s.Project)
+			pv.PendingCount = &s.PendingCount
+			v.Projects = append(v.Projects, pv)
+		}
+		return a.printJSON(v)
+	}
+	w := tabwriter.NewWriter(a.deps.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "ID\tNAME\tPENDING\tREMOTE\tPATH")
+	for _, s := range list.Projects {
+		remote := s.Project.RemoteURL
+		if remote == "" {
+			remote = "-"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\n", s.Project.ID.Short(), s.Project.Name(), s.PendingCount, remote, s.Project.Path)
+	}
+	fmt.Fprintf(w, "-\tinbox\t%d\t-\t-\n", list.InboxPending)
+	if err := w.Flush(); err != nil {
+		return fmt.Errorf("write project list: %w", err)
+	}
+	return nil
+}
