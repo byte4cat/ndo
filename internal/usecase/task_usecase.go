@@ -350,8 +350,8 @@ func (u *TaskUsecase) staleBranches(ctx context.Context, checkout domain.Checkou
 
 // Done completes the referenced tasks. They keep their numbers until the
 // next listing, so they can still be undone by number.
-func (u *TaskUsecase) Done(ctx context.Context, refs []string, scope RefScope, now time.Time) ([]domain.Task, error) {
-	return u.updateEach(ctx, refs, scope, func(ctx context.Context, t domain.Task) (domain.Task, error) {
+func (u *TaskUsecase) Done(ctx context.Context, in TaskRefs, now time.Time) ([]domain.Task, error) {
+	return u.updateEach(ctx, in, func(ctx context.Context, t domain.Task) (domain.Task, error) {
 		if !t.IsDone() {
 			t.DoneAt = now
 		}
@@ -360,8 +360,8 @@ func (u *TaskUsecase) Done(ctx context.Context, refs []string, scope RefScope, n
 }
 
 // Undo makes the referenced tasks pending again.
-func (u *TaskUsecase) Undo(ctx context.Context, refs []string, scope RefScope) ([]domain.Task, error) {
-	return u.updateEach(ctx, refs, scope, func(ctx context.Context, t domain.Task) (domain.Task, error) {
+func (u *TaskUsecase) Undo(ctx context.Context, in TaskRefs) ([]domain.Task, error) {
+	return u.updateEach(ctx, in, func(ctx context.Context, t domain.Task) (domain.Task, error) {
 		return reopen(ctx, u.tasks, t)
 	})
 }
@@ -383,10 +383,14 @@ func reopen(ctx context.Context, tasks domain.TaskRepository, t domain.Task) (do
 }
 
 // Remove deletes the referenced tasks.
-func (u *TaskUsecase) Remove(ctx context.Context, refs []string, scope RefScope) ([]domain.Task, error) {
+func (u *TaskUsecase) Remove(ctx context.Context, in TaskRefs) ([]domain.Task, error) {
+	r, err := u.reachOf(ctx, in)
+	if err != nil {
+		return nil, err
+	}
 	var removed []domain.Task
-	err := u.tx.WithinTx(ctx, func(ctx context.Context) error {
-		found, err := resolveTasks(ctx, u.tasks, refs, scope)
+	err = u.tx.WithinTx(ctx, func(ctx context.Context) error {
+		found, err := resolveTasks(ctx, u.tasks, in.Refs, r)
 		if err != nil {
 			return err
 		}
@@ -403,13 +407,16 @@ func (u *TaskUsecase) Remove(ctx context.Context, refs []string, scope RefScope)
 
 func (u *TaskUsecase) updateEach(
 	ctx context.Context,
-	refs []string,
-	scope RefScope,
+	in TaskRefs,
 	change func(context.Context, domain.Task) (domain.Task, error),
 ) ([]domain.Task, error) {
+	r, err := u.reachOf(ctx, in)
+	if err != nil {
+		return nil, err
+	}
 	var updated []domain.Task
-	err := u.tx.WithinTx(ctx, func(ctx context.Context) error {
-		found, err := resolveTasks(ctx, u.tasks, refs, scope)
+	err = u.tx.WithinTx(ctx, func(ctx context.Context) error {
+		found, err := resolveTasks(ctx, u.tasks, in.Refs, r)
 		if err != nil {
 			return err
 		}
@@ -428,6 +435,35 @@ func (u *TaskUsecase) updateEach(
 		return nil
 	})
 	return updated, err
+}
+
+// reachOf works out which tasks the references of in may name, as `ndo list`
+// with the same flags would show them.
+func (u *TaskUsecase) reachOf(ctx context.Context, in TaskRefs) (reach, error) {
+	switch in.Scope {
+	case ListScope_Everywhere:
+		return reach{kind: reachKind_Everywhere}, nil
+	case ListScope_Inbox:
+		return reach{kind: reachKind_InboxOnly}, nil
+	case ListScope_Current:
+		checkout, inRepo, err := u.locator.inspect(ctx, in.Dir)
+		if err != nil {
+			return reach{}, err
+		}
+		if !inRepo {
+			return reach{kind: reachKind_InboxList}, nil
+		}
+		project, err := u.locator.find(ctx, checkout)
+		if errors.Is(err, domain.ErrNotFound) || errors.Is(err, domain.ErrNoCommits) {
+			return reach{kind: reachKind_Untracked}, nil
+		}
+		if err != nil {
+			return reach{}, err
+		}
+		return reach{kind: reachKind_Project, projectID: project.ID, branch: checkout.Branch, allBranches: in.AllBranches}, nil
+	default:
+		return reach{}, fmt.Errorf("%w: unknown list scope %d", domain.ErrInvalidInput, in.Scope)
+	}
 }
 
 // ShareBranch makes the current project's tasks on branch visible on every branch.

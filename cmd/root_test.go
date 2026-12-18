@@ -244,6 +244,67 @@ func TestRun_InboxGuardOnTaskCommands(t *testing.T) {
 	})
 }
 
+// A number only reaches what `ndo list` with the same flags shows: on main,
+// `ndo done 1` once completed a feature-only task the list did not show.
+func TestRun_NumbersReachOnlyTheListedTasks(t *testing.T) {
+	h := newHarness(t)
+	h.dir = testutil.NewRepoWithCommit(t, "proj")
+	testutil.Git(t, h.dir, "checkout", "-q", "-b", "feature")
+	require.Equal(t, 0, h.run("add", "-b", "feature only").code)
+	testutil.Git(t, h.dir, "checkout", "-q", "main")
+	require.Equal(t, 0, h.run("add", "shared").code)
+	require.Equal(t, 0, h.run("add", "-i", "in the inbox").code)
+	r := h.run("list")
+	require.Equal(t, "proj\n  2  shared\n", r.stdout, "numbering is global, so the hidden feature task holds 1")
+
+	testCases := []struct {
+		Name string
+		Args []string
+	}{
+		{Name: "a task on another branch", Args: []string{"done", "1"}},
+		{Name: "an inbox task from inside a repository", Args: []string{"rm", "3"}},
+	}
+	for i, tc := range testCases {
+		t.Run(fmt.Sprintf("CASE %d: %s is refused", i+1, tc.Name), func(t *testing.T) {
+			r := h.run(tc.Args...)
+			assert.Equal(t, 1, r.code)
+			assert.Contains(t, r.stderr, "is not in this list; add -a for every branch, -i for the inbox or -e for everywhere")
+			assert.Empty(t, r.stdout)
+		})
+	}
+
+	t.Run("the flags that show a task let its number reach it", func(t *testing.T) {
+		r := h.run("done", "-a", "1")
+		require.Equal(t, 0, r.code, r.stderr)
+		assert.Equal(t, "completed 1: feature only\n", r.stdout)
+		r = h.run("undo", "-e", "1")
+		require.Equal(t, 0, r.code, r.stderr)
+		r = h.run("rm", "-i", "3")
+		require.Equal(t, 0, r.code, r.stderr)
+		assert.Equal(t, "removed 3: in the inbox\n", r.stdout)
+	})
+
+	t.Run("a UUID prefix reaches any task", func(t *testing.T) {
+		out := h.run("list", "--json", "-a").stdout
+		var listed struct {
+			Tasks []struct {
+				ID     string  `json:"id"`
+				Branch *string `json:"branch"`
+			} `json:"tasks"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(out), &listed))
+		var featureID string
+		for _, task := range listed.Tasks {
+			if task.Branch != nil {
+				featureID = task.ID
+			}
+		}
+		require.NotEmpty(t, featureID)
+		r := h.run("done", featureID[:8])
+		require.Equal(t, 0, r.code, r.stderr)
+	})
+}
+
 func TestRun_JSON(t *testing.T) {
 	h := newHarness(t)
 	h.dir = testutil.NewRepoWithCommit(t, "proj")

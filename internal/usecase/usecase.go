@@ -114,17 +114,77 @@ func noCommitsError(checkout domain.Checkout) error {
 
 // resolveTasks finds the tasks that refs name. Each ref is a task number or a
 // UUID prefix. If any ref fails, no task is returned.
-// RefScope is which tasks a task reference may name.
-type RefScope int
+// TaskRefs names the tasks done, undo and remove act on. A task number only
+// reaches the tasks `ndo list` with the same flags shows, so a number read off
+// one list cannot change a task the person cannot see; a UUID reaches any task
+// unless Scope is ListScope_Inbox, which refuses everything outside the inbox.
+type TaskRefs struct {
+	Dir         string
+	Refs        []string
+	Scope       ListScope
+	AllBranches bool
+}
+
+// reachKind is how far the task references of one command reach.
+type reachKind int
 
 const (
-	// RefScope_Any accepts a task anywhere: short numbers are global.
-	RefScope_Any RefScope = iota
-	// RefScope_Inbox accepts only tasks in the personal inbox.
-	RefScope_Inbox
+	// reachKind_Everywhere accepts any task (-e).
+	reachKind_Everywhere reachKind = iota
+	// reachKind_InboxOnly accepts only inbox tasks, by number or UUID (-i).
+	reachKind_InboxOnly
+	// reachKind_InboxList limits numbers to the inbox (outside a repository).
+	reachKind_InboxList
+	// reachKind_Project limits numbers to the current project's list.
+	reachKind_Project
+	// reachKind_Untracked is a repository with no ndo project: no number reaches.
+	reachKind_Untracked
 )
 
-func resolveTasks(ctx context.Context, tasks domain.TaskRepository, refs []string, scope RefScope) ([]domain.Task, error) {
+type reach struct {
+	kind        reachKind
+	projectID   domain.ProjectID
+	branch      domain.Branch
+	allBranches bool
+}
+
+// check reports a task the reach does not allow; byNumber says whether ref
+// named it by its task number.
+func (r reach) check(task domain.Task, ref string, byNumber bool) error {
+	ref = strings.TrimSpace(ref)
+	outside := fmt.Errorf("%w: task %s is not in this list; add -a for every branch, -i for the inbox or -e for everywhere",
+		domain.ErrTaskNotFound, ref)
+	switch r.kind {
+	case reachKind_Everywhere:
+		return nil
+	case reachKind_InboxOnly:
+		if task.ProjectID != domain.ProjectID_Inbox {
+			return fmt.Errorf("%w: task %s is not in the inbox", domain.ErrTaskNotFound, ref)
+		}
+		return nil
+	case reachKind_InboxList:
+		if byNumber && task.ProjectID != domain.ProjectID_Inbox {
+			return outside
+		}
+		return nil
+	case reachKind_Project:
+		onList := task.ProjectID == r.projectID &&
+			(r.allBranches || task.Branch == domain.Branch_Shared || task.Branch == r.branch)
+		if byNumber && !onList {
+			return outside
+		}
+		return nil
+	case reachKind_Untracked:
+		if byNumber {
+			return outside
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: unknown task reach %d", domain.ErrInvalidInput, r.kind)
+	}
+}
+
+func resolveTasks(ctx context.Context, tasks domain.TaskRepository, refs []string, r reach) ([]domain.Task, error) {
 	if len(refs) == 0 {
 		return nil, fmt.Errorf("%w: no task given", domain.ErrInvalidInput)
 	}
@@ -132,12 +192,12 @@ func resolveTasks(ctx context.Context, tasks domain.TaskRepository, refs []strin
 	var errs []error
 	seen := map[domain.TaskID]bool{}
 	for _, ref := range refs {
-		task, err := resolveTask(ctx, tasks, ref)
+		task, byNumber, err := resolveTask(ctx, tasks, ref)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		if err := checkScope(task, ref, scope); err != nil {
+		if err := r.check(task, ref, byNumber); err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -152,52 +212,38 @@ func resolveTasks(ctx context.Context, tasks domain.TaskRepository, refs []strin
 	return found, nil
 }
 
-// checkScope reports a task that scope does not allow.
-func checkScope(task domain.Task, ref string, scope RefScope) error {
-	switch scope {
-	case RefScope_Any:
-		return nil
-	case RefScope_Inbox:
-		if task.ProjectID != domain.ProjectID_Inbox {
-			return fmt.Errorf("%w: task %s is not in the inbox", domain.ErrTaskNotFound, strings.TrimSpace(ref))
-		}
-		return nil
-	default:
-		return fmt.Errorf("%w: unknown task scope %d", domain.ErrInvalidInput, scope)
-	}
-}
-
-func resolveTask(ctx context.Context, tasks domain.TaskRepository, ref string) (domain.Task, error) {
+// resolveTask finds the task ref names; byNumber says it was found by its task number.
+func resolveTask(ctx context.Context, tasks domain.TaskRepository, ref string) (task domain.Task, byNumber bool, err error) {
 	ref = strings.TrimSpace(ref)
 	if n, err := strconv.Atoi(ref); err == nil && n > 0 {
-		task, err := tasks.FindByShortID(ctx, domain.ShortID(n))
+		found, err := tasks.FindByShortID(ctx, domain.ShortID(n))
 		if err == nil {
-			return task, nil
+			return found, true, nil
 		}
 		if !errors.Is(err, domain.ErrNotFound) {
-			return domain.Task{}, err
+			return domain.Task{}, false, err
 		}
 		// A number that long might also be the start of a UUID.
 		if len(ref) < domain.MinIDPrefixLen {
-			return domain.Task{}, fmt.Errorf("%w: no task numbered %d (run `ndo list` to see the numbers)",
+			return domain.Task{}, false, fmt.Errorf("%w: no task numbered %d (run `ndo list` to see the numbers)",
 				domain.ErrTaskNotFound, n)
 		}
 	}
 	prefix, err := domain.NormalizeIDPrefix(ref)
 	if err != nil {
-		return domain.Task{}, err
+		return domain.Task{}, false, err
 	}
 	matches, err := tasks.FindByIDPrefix(ctx, prefix)
 	if err != nil {
-		return domain.Task{}, err
+		return domain.Task{}, false, err
 	}
 	switch len(matches) {
 	case 0:
-		return domain.Task{}, fmt.Errorf("%w: no task number or id starts with %q", domain.ErrTaskNotFound, ref)
+		return domain.Task{}, false, fmt.Errorf("%w: no task number or id starts with %q", domain.ErrTaskNotFound, ref)
 	case 1:
-		return matches[0], nil
+		return matches[0], false, nil
 	default:
-		return domain.Task{}, fmt.Errorf("%w: id prefix %q matches %d tasks; give more characters",
+		return domain.Task{}, false, fmt.Errorf("%w: id prefix %q matches %d tasks; give more characters",
 			domain.ErrAmbiguousRef, ref, len(matches))
 	}
 }
