@@ -189,6 +189,50 @@ func TestRun_TaskFlow(t *testing.T) {
 	})
 }
 
+func TestRun_InboxGuardOnTaskCommands(t *testing.T) {
+	h := newHarness(t)
+	h.dir = testutil.NewRepoWithCommit(t, "proj")
+	require.Equal(t, 0, h.run("add", "-i", "in the inbox").code)
+	require.Equal(t, 0, h.run("add", "in the project").code)
+
+	testCases := []struct {
+		Name string
+		Args []string
+	}{
+		{Name: "done", Args: []string{"done", "-i", "2"}},
+		{Name: "undo", Args: []string{"undo", "-i", "2"}},
+		{Name: "rm", Args: []string{"rm", "-i", "2"}},
+	}
+	for i, tc := range testCases {
+		t.Run(fmt.Sprintf("CASE %d: %s refuses a project task", i+1, tc.Name), func(t *testing.T) {
+			r := h.run(tc.Args...)
+			assert.Equal(t, 1, r.code)
+			assert.Contains(t, r.stderr, "ndo: no such task: task 2 is not in the inbox")
+			assert.Empty(t, r.stdout)
+		})
+	}
+	require.Equal(t, 0, h.run("list").code)
+	assert.Equal(t, "proj\n  2  in the project\n", h.run("list").stdout, "the refused calls changed nothing")
+
+	t.Run("done, undo and rm accept an inbox task", func(t *testing.T) {
+		r := h.run("done", "-i", "1")
+		require.Equal(t, 0, r.code, r.stderr)
+		assert.Equal(t, "completed 1: in the inbox\n", r.stdout)
+		r = h.run("undo", "--inbox", "1")
+		require.Equal(t, 0, r.code, r.stderr)
+		assert.Equal(t, "reopened 1: in the inbox\n", r.stdout)
+		r = h.run("rm", "-i", "1")
+		require.Equal(t, 0, r.code, r.stderr)
+		assert.Equal(t, "removed 1: in the inbox\n", r.stdout)
+	})
+
+	t.Run("without -i a number reaches any list", func(t *testing.T) {
+		r := h.run("done", "2")
+		require.Equal(t, 0, r.code, r.stderr)
+		assert.Equal(t, "completed 2: in the project\n", r.stdout)
+	})
+}
+
 func TestRun_JSON(t *testing.T) {
 	h := newHarness(t)
 	h.dir = testutil.NewRepoWithCommit(t, "proj")

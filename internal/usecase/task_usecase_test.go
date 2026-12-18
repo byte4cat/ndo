@@ -152,7 +152,7 @@ func TestTaskUsecase_List(t *testing.T) {
 	add(t, s, clock, repo, usecase.AddTarget_Branch, "on feature")
 	testutil.Git(t, repo, "checkout", "-q", "main")
 	done := add(t, s, clock, repo, usecase.AddTarget_Default, "finished")
-	_, err := s.Tasks.Done(ctx, []string{string(done.ID)}, clock.Now())
+	_, err := s.Tasks.Done(ctx, []string{string(done.ID)}, usecase.RefScope_Any, clock.Now())
 	require.NoError(t, err)
 	add(t, s, clock, repo, usecase.AddTarget_Inbox, "inbox")
 	add(t, s, clock, other, usecase.AddTarget_Default, "other project")
@@ -207,9 +207,9 @@ func TestTaskUsecase_ShortIDs(t *testing.T) {
 		assert.Equal(t, []domain.ShortID{1, 2, 3, 4}, []domain.ShortID{a1.ShortID, b1.ShortID, inbox.ShortID, a2.ShortID})
 	})
 
-	_, err := s.Tasks.Remove(ctx, []string{"2"})
+	_, err := s.Tasks.Remove(ctx, []string{"2"}, usecase.RefScope_Any)
 	require.NoError(t, err)
-	_, err = s.Tasks.Done(ctx, []string{"1"}, clock.Now())
+	_, err = s.Tasks.Done(ctx, []string{"1"}, usecase.RefScope_Any, clock.Now())
 	require.NoError(t, err)
 
 	t.Run("JSON listing does not renumber", func(t *testing.T) {
@@ -221,12 +221,12 @@ func TestTaskUsecase_ShortIDs(t *testing.T) {
 	})
 
 	t.Run("done task keeps its number until the next listing", func(t *testing.T) {
-		undone, err := s.Tasks.Undo(ctx, []string{"1"})
+		undone, err := s.Tasks.Undo(ctx, []string{"1"}, usecase.RefScope_Any)
 		require.NoError(t, err)
 		require.Len(t, undone, 1)
 		assert.Equal(t, a1.ID, undone[0].ID)
 		assert.False(t, undone[0].IsDone())
-		_, err = s.Tasks.Done(ctx, []string{"1"}, clock.Now())
+		_, err = s.Tasks.Done(ctx, []string{"1"}, usecase.RefScope_Any, clock.Now())
 		require.NoError(t, err)
 	})
 
@@ -250,7 +250,7 @@ func TestTaskUsecase_ShortIDs(t *testing.T) {
 	})
 
 	t.Run("undo of a task without a number gives it one", func(t *testing.T) {
-		undone, err := s.Tasks.Undo(ctx, []string{string(a1.ID)})
+		undone, err := s.Tasks.Undo(ctx, []string{string(a1.ID)}, usecase.RefScope_Any)
 		require.NoError(t, err)
 		assert.Equal(t, domain.ShortID(4), undone[0].ShortID)
 	})
@@ -283,14 +283,14 @@ func TestTaskUsecase_Refs(t *testing.T) {
 	}
 	for i, tc := range testCases {
 		t.Run(fmt.Sprintf("CASE %d: %s", i+1, tc.Name), func(t *testing.T) {
-			done, err := s.Tasks.Done(ctx, tc.Refs, clock.Now())
+			done, err := s.Tasks.Done(ctx, tc.Refs, usecase.RefScope_Any, clock.Now())
 			require.NoError(t, err)
 			var ids []domain.TaskID
 			for _, task := range done {
 				ids = append(ids, task.ID)
 			}
 			assert.Equal(t, tc.Expected, ids)
-			_, err = s.Tasks.Undo(ctx, tc.Refs)
+			_, err = s.Tasks.Undo(ctx, tc.Refs, usecase.RefScope_Any)
 			require.NoError(t, err)
 		})
 	}
@@ -309,13 +309,13 @@ func TestTaskUsecase_Refs(t *testing.T) {
 	}
 	for i, tc := range errorCases {
 		t.Run(fmt.Sprintf("ERROR CASE %d: %s", i+1, tc.Name), func(t *testing.T) {
-			_, err := s.Tasks.Done(ctx, tc.Refs, clock.Now())
+			_, err := s.Tasks.Done(ctx, tc.Refs, usecase.RefScope_Any, clock.Now())
 			assert.ErrorIs(t, err, tc.Expected)
 		})
 	}
 
 	t.Run("a bad ref leaves the good ones untouched", func(t *testing.T) {
-		_, err := s.Tasks.Remove(ctx, []string{"1", "2", "nope0000"})
+		_, err := s.Tasks.Remove(ctx, []string{"1", "2", "nope0000"}, usecase.RefScope_Any)
 		require.Error(t, err)
 		for _, id := range []domain.TaskID{first.ID, second.ID} {
 			_, err = s.TaskRepo.Get(ctx, id)

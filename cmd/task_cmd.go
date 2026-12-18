@@ -118,8 +118,21 @@ func runList(ctx context.Context, a *app, f listFlags) error {
 	return nil
 }
 
+// refScope turns the --inbox flag of done, undo and remove into a RefScope.
+// Task numbers are global, so the flag only guards against naming a task
+// outside the inbox.
+func refScope(inbox bool) usecase.RefScope {
+	if inbox {
+		return usecase.RefScope_Inbox
+	}
+	return usecase.RefScope_Any
+}
+
+const refInboxUsage = "only accept tasks in the personal inbox (numbers are global, so this is a guard, not a filter)"
+
 func newDoneCmd(a *app) *cobra.Command {
-	return &cobra.Command{
+	var inbox bool
+	cmd := &cobra.Command{
 		Use:   "done <id...>",
 		Short: "Complete tasks (by number or id prefix)",
 		Args:  cobra.MinimumNArgs(1),
@@ -129,17 +142,20 @@ func newDoneCmd(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			tasks, err := s.Tasks.Done(ctx, args, a.deps.Now())
+			tasks, err := s.Tasks.Done(ctx, args, refScope(inbox), a.deps.Now())
 			if err != nil {
 				return err
 			}
 			return a.printTasks(tasks, "completed")
 		},
 	}
+	cmd.Flags().BoolVarP(&inbox, "inbox", "i", false, refInboxUsage)
+	return cmd
 }
 
 func newUndoCmd(a *app) *cobra.Command {
-	return &cobra.Command{
+	var inbox bool
+	cmd := &cobra.Command{
 		Use:   "undo <id...>",
 		Short: "Make completed tasks pending again",
 		Args:  cobra.MinimumNArgs(1),
@@ -149,17 +165,20 @@ func newUndoCmd(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			tasks, err := s.Tasks.Undo(ctx, args)
+			tasks, err := s.Tasks.Undo(ctx, args, refScope(inbox))
 			if err != nil {
 				return err
 			}
 			return a.printTasks(tasks, "reopened")
 		},
 	}
+	cmd.Flags().BoolVarP(&inbox, "inbox", "i", false, refInboxUsage)
+	return cmd
 }
 
 func newRemoveCmd(a *app) *cobra.Command {
-	return &cobra.Command{
+	var inbox bool
+	cmd := &cobra.Command{
 		Use:     "remove <id...>",
 		Aliases: []string{"rm"},
 		Short:   "Delete tasks",
@@ -170,13 +189,15 @@ func newRemoveCmd(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			tasks, err := s.Tasks.Remove(ctx, args)
+			tasks, err := s.Tasks.Remove(ctx, args, refScope(inbox))
 			if err != nil {
 				return err
 			}
 			return a.printTasks(tasks, "removed")
 		},
 	}
+	cmd.Flags().BoolVarP(&inbox, "inbox", "i", false, refInboxUsage)
+	return cmd
 }
 
 func newBranchCmd(a *app) *cobra.Command {

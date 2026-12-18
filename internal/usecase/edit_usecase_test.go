@@ -141,12 +141,12 @@ func TestEditUsecase_Edit_ConcurrentChanges(t *testing.T) {
 
 	result, err := f.edit(t, usecase.EditInput{}, func(doc string) string {
 		// While the editor is open, an agent works on the same tasks.
-		_, err := f.s.Tasks.Done(ctx, []string{string(agentDone.ID)}, f.clock.Now())
+		_, err := f.s.Tasks.Done(ctx, []string{string(agentDone.ID)}, usecase.RefScope_Any, f.clock.Now())
 		require.NoError(t, err)
 		changed := f.get(t, agentText.ID)
 		changed.Text = "agent's new wording"
 		require.NoError(t, f.s.TaskRepo.Update(ctx, changed))
-		_, err = f.s.Tasks.Remove(ctx, []string{string(deleted.ID)})
+		_, err = f.s.Tasks.Remove(ctx, []string{string(deleted.ID)}, usecase.RefScope_Any)
 		require.NoError(t, err)
 
 		// The person only marks agentText done and rewords the deleted one.
@@ -237,7 +237,7 @@ func TestEditUsecase_Edit_Scopes(t *testing.T) {
 	add(t, f.s, f.clock, f.repo, usecase.AddTarget_Branch, "other branch")
 	testutil.Git(t, f.repo, "checkout", "-q", "main")
 	done := add(t, f.s, f.clock, f.repo, usecase.AddTarget_Default, "done")
-	_, err := f.s.Tasks.Done(context.Background(), []string{string(done.ID)}, f.clock.Now())
+	_, err := f.s.Tasks.Done(context.Background(), []string{string(done.ID)}, usecase.RefScope_Any, f.clock.Now())
 	require.NoError(t, err)
 
 	testCases := []struct {

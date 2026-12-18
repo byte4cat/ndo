@@ -350,8 +350,8 @@ func (u *TaskUsecase) staleBranches(ctx context.Context, checkout domain.Checkou
 
 // Done completes the referenced tasks. They keep their numbers until the
 // next listing, so they can still be undone by number.
-func (u *TaskUsecase) Done(ctx context.Context, refs []string, now time.Time) ([]domain.Task, error) {
-	return u.updateEach(ctx, refs, func(ctx context.Context, t domain.Task) (domain.Task, error) {
+func (u *TaskUsecase) Done(ctx context.Context, refs []string, scope RefScope, now time.Time) ([]domain.Task, error) {
+	return u.updateEach(ctx, refs, scope, func(ctx context.Context, t domain.Task) (domain.Task, error) {
 		if !t.IsDone() {
 			t.DoneAt = now
 		}
@@ -360,8 +360,8 @@ func (u *TaskUsecase) Done(ctx context.Context, refs []string, now time.Time) ([
 }
 
 // Undo makes the referenced tasks pending again.
-func (u *TaskUsecase) Undo(ctx context.Context, refs []string) ([]domain.Task, error) {
-	return u.updateEach(ctx, refs, func(ctx context.Context, t domain.Task) (domain.Task, error) {
+func (u *TaskUsecase) Undo(ctx context.Context, refs []string, scope RefScope) ([]domain.Task, error) {
+	return u.updateEach(ctx, refs, scope, func(ctx context.Context, t domain.Task) (domain.Task, error) {
 		return reopen(ctx, u.tasks, t)
 	})
 }
@@ -383,10 +383,10 @@ func reopen(ctx context.Context, tasks domain.TaskRepository, t domain.Task) (do
 }
 
 // Remove deletes the referenced tasks.
-func (u *TaskUsecase) Remove(ctx context.Context, refs []string) ([]domain.Task, error) {
+func (u *TaskUsecase) Remove(ctx context.Context, refs []string, scope RefScope) ([]domain.Task, error) {
 	var removed []domain.Task
 	err := u.tx.WithinTx(ctx, func(ctx context.Context) error {
-		found, err := resolveTasks(ctx, u.tasks, refs)
+		found, err := resolveTasks(ctx, u.tasks, refs, scope)
 		if err != nil {
 			return err
 		}
@@ -404,11 +404,12 @@ func (u *TaskUsecase) Remove(ctx context.Context, refs []string) ([]domain.Task,
 func (u *TaskUsecase) updateEach(
 	ctx context.Context,
 	refs []string,
+	scope RefScope,
 	change func(context.Context, domain.Task) (domain.Task, error),
 ) ([]domain.Task, error) {
 	var updated []domain.Task
 	err := u.tx.WithinTx(ctx, func(ctx context.Context) error {
-		found, err := resolveTasks(ctx, u.tasks, refs)
+		found, err := resolveTasks(ctx, u.tasks, refs, scope)
 		if err != nil {
 			return err
 		}

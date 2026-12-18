@@ -27,7 +27,7 @@ ndo edit                          # edit as Markdown in $VISUAL / $EDITOR / vi
 |---|---|
 | `ndo add <text...>` | `-b/--branch` adds to the current branch only (an error on a detached HEAD); `-i/--inbox` adds to the inbox. Outside a repository tasks always go to the inbox. |
 | `ndo list` (`ls`) | Pending tasks of the current project that are shared or on the current branch; the inbox outside a repository. `-a` every branch, `-d` include completed, `-i` the inbox, `-e` every project plus the inbox. |
-| `ndo done/undo/remove(rm) <id...>` | If any id does not match, nothing is changed. |
+| `ndo done/undo/remove(rm) <id...>` | If any id does not match, nothing is changed. Numbers are global, so no scope flag is needed; `-i/--inbox` is a guard that refuses any task outside the inbox. |
 | `ndo edit` | Same scope as `list` (`-a`, `-d`, `-i`). |
 | `ndo projects` | Every project (short id, name, pending count, remote, path) and the inbox's pending count. |
 | `ndo project split` | A fork shares its root commit with upstream; run this in the fork's checkout to make it a new, empty project. |

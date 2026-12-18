@@ -114,7 +114,17 @@ func noCommitsError(checkout domain.Checkout) error {
 
 // resolveTasks finds the tasks that refs name. Each ref is a task number or a
 // UUID prefix. If any ref fails, no task is returned.
-func resolveTasks(ctx context.Context, tasks domain.TaskRepository, refs []string) ([]domain.Task, error) {
+// RefScope is which tasks a task reference may name.
+type RefScope int
+
+const (
+	// RefScope_Any accepts a task anywhere: short numbers are global.
+	RefScope_Any RefScope = iota
+	// RefScope_Inbox accepts only tasks in the personal inbox.
+	RefScope_Inbox
+)
+
+func resolveTasks(ctx context.Context, tasks domain.TaskRepository, refs []string, scope RefScope) ([]domain.Task, error) {
 	if len(refs) == 0 {
 		return nil, fmt.Errorf("%w: no task given", domain.ErrInvalidInput)
 	}
@@ -127,6 +137,10 @@ func resolveTasks(ctx context.Context, tasks domain.TaskRepository, refs []strin
 			errs = append(errs, err)
 			continue
 		}
+		if err := checkScope(task, ref, scope); err != nil {
+			errs = append(errs, err)
+			continue
+		}
 		if !seen[task.ID] {
 			seen[task.ID] = true
 			found = append(found, task)
@@ -136,6 +150,21 @@ func resolveTasks(ctx context.Context, tasks domain.TaskRepository, refs []strin
 		return nil, errors.Join(errs...)
 	}
 	return found, nil
+}
+
+// checkScope reports a task that scope does not allow.
+func checkScope(task domain.Task, ref string, scope RefScope) error {
+	switch scope {
+	case RefScope_Any:
+		return nil
+	case RefScope_Inbox:
+		if task.ProjectID != domain.ProjectID_Inbox {
+			return fmt.Errorf("%w: task %s is not in the inbox", domain.ErrTaskNotFound, strings.TrimSpace(ref))
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: unknown task scope %d", domain.ErrInvalidInput, scope)
+	}
 }
 
 func resolveTask(ctx context.Context, tasks domain.TaskRepository, ref string) (domain.Task, error) {
