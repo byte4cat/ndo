@@ -36,7 +36,7 @@ ndo edit                          # edit as Markdown in $VISUAL / $EDITOR / vi
 | `ndo branch drop <branch>` | Delete the branch's tasks (completed ones too). |
 | `ndo backup <file>` | Write a consistent copy of the database; refuses an existing file. |
 
-Global flags: `--json` (for programs) and `--actor human|agent`. Errors go to stderr as `ndo: <error>` with exit code 1.
+Global flags: `--json` (for programs) and `--actor human|agent`. `ndo --skill` prints a skill file that teaches coding agents to use ndo; install it with `ndo --skill > ~/.claude/skills/ndo/SKILL.md` (Claude Code), and run it again after upgrading ndo. Errors go to stderr as `ndo: <error>` with exit code 1.
 
 ### Task ids
 

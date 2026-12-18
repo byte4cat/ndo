@@ -118,6 +118,17 @@ func TestRun_HelpCreatesNothing(t *testing.T) {
 	assert.ErrorIs(t, err, os.ErrNotExist)
 }
 
+func TestRun_SkillPrintsTheSkillFileAndOpensNothing(t *testing.T) {
+	h := newHarness(t)
+	r := h.run("--skill")
+	require.Equal(t, 0, r.code, r.stderr)
+	assert.True(t, strings.HasPrefix(r.stdout, "---\nname: ndo\n"), r.stdout)
+	assert.Contains(t, r.stdout, "--actor agent")
+	assert.Empty(t, r.stderr)
+	_, err := os.Stat(filepath.Dir(h.env["NDO_DB"]))
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
 func TestRun_Errors(t *testing.T) {
 	testCases := []struct {
 		Name   string

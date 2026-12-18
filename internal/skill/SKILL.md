@@ -1,0 +1,61 @@
+---
+name: ndo
+description: "Use the ndo to-do list CLI (one list per git repository, plus a personal inbox) from an agent. Use only when the user mentions ndo, or asks to record, check off or read items on their to-do list, and no mcp__todo__* tools are available. When mcp__todo__* tools exist, use them instead and do not run ndo."
+---
+
+# ndo
+
+ndo keeps one to-do list per git repository, shared by every clone and worktree, plus a personal inbox. People and agents share the same lists, stored in one SQLite database.
+
+## Before running ndo
+
+- If `mcp__todo__*` tools are available (the /todo mod is on), use them and do not run `ndo` yourself.
+- Check that ndo is installed: `command -v ndo || test -x ~/go/bin/ndo`. If neither exists, tell the user and stop; do not install it unless asked.
+- Never run `ndo edit`: it opens an editor and waits for a person.
+
+## Always
+
+- Add `--json` to every command, and read state from the output instead of predicting it.
+- Add `--actor agent` to every command that changes the list (or run with `NDO_ACTOR=agent`), so people can tell your items from theirs.
+- Name tasks by their full UUID (`id` in the JSON). Never use the short numbers people see: they are renumbered whenever a person lists tasks, and `--json` output does not carry them.
+- End the text of `add` with `--` first when it may start with `-`: `ndo add --json --actor agent -- "-x flag is wrong"`.
+- A non-zero exit means nothing changed; the reason is on stderr as `ndo: <error>`.
+
+## Reading the list
+
+```bash
+ndo list --json          # pending tasks of this repository: shared ones plus this branch's
+ndo list --json -a       # every branch
+ndo list --json -d       # include completed tasks
+ndo list --json -i       # the personal inbox
+```
+
+`list --json` returns `{tasks, projects, staleBranches, scope, currentProject, currentBranch}`. Each task has `id`, `projectId` (null for the inbox), `branch` (null when shared), `text`, `actor` (`human` or `agent`), `createdAt`, `doneAt` (null while pending).
+
+`scope` says where the tasks came from:
+
+- `project`: a repository with an ndo project.
+- `untracked`: a repository with no ndo project yet; the first `add` creates it. A repository with no commits cannot have one.
+- `inbox`: the personal inbox (`-i`, or outside a repository).
+- `everywhere`: every project and the inbox (`-e`).
+
+## Changing the list
+
+```bash
+ndo add --json --actor agent -- "text"        # shared by every branch of this repository
+ndo add --json --actor agent -b -- "text"     # this branch only
+ndo add --json --actor agent -i -- "text"     # the personal inbox
+ndo done --json --actor agent <uuid>...
+ndo undo --json --actor agent <uuid>...
+ndo remove --json --actor agent <uuid>...
+```
+
+- Add shared items on the repository's default branch, and branch-only items for work that belongs to a feature branch.
+- Completing or reopening any item is fine, including items a person created.
+- **Before removing an item whose `actor` is `human`, ask the user and wait for a yes.** Remove your own items freely. Prefer `done` over `remove` for finished work.
+- `done`, `undo` and `remove` accept several UUIDs; if any does not match, nothing changes. Add `-i` to refuse anything outside the inbox.
+
+## Working with the list
+
+- Read the list before starting new work, add the items you and the user agree to do, and mark each done when it is finished.
+- Do not touch branches' tasks with `ndo branch share` / `ndo branch drop`, or projects with `ndo project split` / `relink`, unless the user asks.

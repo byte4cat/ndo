@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/byte4cat/ndo/internal/config"
+	"github.com/byte4cat/ndo/internal/skill"
 	"github.com/byte4cat/ndo/internal/usecase"
 )
 
@@ -123,10 +124,17 @@ func newRootCmd(a *app) *cobra.Command {
 	root.PersistentFlags().StringVar(&a.flags.actor, "actor", "",
 		"who is running ndo: human or agent (default $NDO_ACTOR, else human)")
 
-	// `ndo` alone is `ndo list`, with the same flags.
+	// `ndo` alone is `ndo list`, with the same flags; `ndo --skill` prints
+	// the agent skill file instead and opens nothing.
 	var rootList listFlags
+	var printSkill bool
 	addListFlags(root, &rootList)
+	root.Flags().BoolVar(&printSkill, "skill", false, "print the agent skill file and exit")
 	root.RunE = func(cmd *cobra.Command, _ []string) error {
+		if printSkill {
+			_, err := io.WriteString(a.deps.Stdout, skill.Text())
+			return err
+		}
 		return runList(cmd.Context(), a, rootList)
 	}
 
