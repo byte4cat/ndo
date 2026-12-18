@@ -137,6 +137,78 @@ func (u *EditUsecase) Edit(ctx context.Context, in EditInput) (EditResult, error
 	return result, nil
 }
 
+// EditTaskResult is what editing one task did.
+type EditTaskResult struct {
+	// Task is the task as it is now; as it was when nothing changed.
+	Task    domain.Task
+	Changed bool
+}
+
+// EditTask opens the one task in names in the editor: its title, then its
+// description. Only the fields the person changed are written, so changes
+// others make meanwhile survive. A malformed document changes nothing and is
+// kept on disk.
+func (u *EditUsecase) EditTask(ctx context.Context, in TaskRefs) (EditTaskResult, error) {
+	original, err := resolveOne(ctx, u.locator, u.tasks, in)
+	if err != nil {
+		return EditTaskResult{}, err
+	}
+	path, err := u.writeTemp(renderTaskDocument(original))
+	if err != nil {
+		return EditTaskResult{}, err
+	}
+	if err := u.editor.Edit(ctx, path); err != nil {
+		return EditTaskResult{}, fmt.Errorf("run editor: %w (the document is in %s)", err, path)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return EditTaskResult{}, fmt.Errorf("read edited file %s: %w", path, err)
+	}
+	title, description, err := parseTaskDocument(string(content))
+	if err != nil {
+		var le *lineError
+		if errors.As(err, &le) {
+			return EditTaskResult{}, &domain.EditFormatError{Line: le.line, Reason: le.reason, KeptPath: path}
+		}
+		return EditTaskResult{}, err
+	}
+
+	result := EditTaskResult{Task: original}
+	titleChanged := title != original.Text
+	descriptionChanged := description != original.Description
+	if titleChanged || descriptionChanged {
+		err = u.tx.WithinTx(ctx, func(ctx context.Context) error {
+			current, err := u.tasks.Get(ctx, original.ID)
+			if errors.Is(err, domain.ErrNotFound) {
+				return fmt.Errorf("%w: task %s was deleted while you were editing it", domain.ErrTaskNotFound, original.ID)
+			}
+			if err != nil {
+				return err
+			}
+			changed := current
+			if titleChanged {
+				changed.Text = title
+			}
+			if descriptionChanged {
+				changed.Description = description
+			}
+			result.Task = changed
+			if changed == current {
+				return nil
+			}
+			result.Changed = true
+			return u.tasks.Update(ctx, changed)
+		})
+		if err != nil {
+			return EditTaskResult{}, fmt.Errorf("%w (your edits are kept in %s)", err, path)
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		return EditTaskResult{}, fmt.Errorf("remove edited file %s: %w", path, err)
+	}
+	return result, nil
+}
+
 func (u *EditUsecase) target(ctx context.Context, in EditInput) (editTarget, error) {
 	switch in.Scope {
 	case EditScope_Current:
@@ -276,7 +348,8 @@ func (u *EditUsecase) update(ctx context.Context, orig domain.Task, item docItem
 	textChanged := item.Text != orig.Text
 	doneChanged := item.Done != orig.IsDone()
 	branchChanged := item.Branch != orig.Branch
-	if !textChanged && !doneChanged && !branchChanged {
+	descriptionChanged := item.Description != orig.Description
+	if !textChanged && !doneChanged && !branchChanged && !descriptionChanged {
 		return nil
 	}
 	current, err := u.tasks.Get(ctx, orig.ID)
@@ -293,6 +366,9 @@ func (u *EditUsecase) update(ctx context.Context, orig domain.Task, item docItem
 	}
 	if branchChanged {
 		changed.Branch = item.Branch
+	}
+	if descriptionChanged {
+		changed.Description = item.Description
 	}
 	if doneChanged {
 		if item.Done {
@@ -325,12 +401,13 @@ func (u *EditUsecase) create(
 		return domain.Task{}, err
 	}
 	task := domain.Task{
-		ID:        id,
-		ProjectID: projectID,
-		Branch:    item.Branch,
-		Text:      item.Text,
-		Actor:     actor,
-		CreatedAt: createdAt,
+		ID:          id,
+		ProjectID:   projectID,
+		Branch:      item.Branch,
+		Text:        item.Text,
+		Description: item.Description,
+		Actor:       actor,
+		CreatedAt:   createdAt,
 	}
 	if item.Done {
 		task.DoneAt = createdAt

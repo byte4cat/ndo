@@ -112,8 +112,6 @@ func noCommitsError(checkout domain.Checkout) error {
 		"or use --inbox to add to your personal inbox", checkout.MainPath, domain.ErrNoCommits)
 }
 
-// resolveTasks finds the tasks that refs name. Each ref is a task number or a
-// UUID prefix. If any ref fails, no task is returned.
 // TaskRefs names the tasks done, undo and remove act on. A task number only
 // reaches the tasks `ndo list` with the same flags shows, so a number read off
 // one list cannot change a task the person cannot see; a UUID reaches any task
@@ -184,6 +182,72 @@ func (r reach) check(task domain.Task, ref string, byNumber bool) error {
 	}
 }
 
+// reach works out which tasks the references of in may name, as `ndo list`
+// with the same flags would show them.
+func (l locator) reach(ctx context.Context, in TaskRefs) (reach, error) {
+	switch in.Scope {
+	case ListScope_Everywhere:
+		return reach{kind: reachKind_Everywhere}, nil
+	case ListScope_Inbox:
+		return reach{kind: reachKind_InboxOnly}, nil
+	case ListScope_Current:
+		checkout, inRepo, err := l.inspect(ctx, in.Dir)
+		if err != nil {
+			return reach{}, err
+		}
+		if !inRepo {
+			return reach{kind: reachKind_InboxList}, nil
+		}
+		project, err := l.find(ctx, checkout)
+		if errors.Is(err, domain.ErrNotFound) || errors.Is(err, domain.ErrNoCommits) {
+			return reach{kind: reachKind_Untracked}, nil
+		}
+		if err != nil {
+			return reach{}, err
+		}
+		return reach{kind: reachKind_Project, projectID: project.ID, branch: checkout.Branch, allBranches: in.AllBranches}, nil
+	default:
+		return reach{}, fmt.Errorf("%w: unknown list scope %d", domain.ErrInvalidInput, in.Scope)
+	}
+}
+
+// query selects the tasks whose numbers the reach allows; ok is false when
+// it allows no number.
+func (r reach) query() (query domain.TaskQuery, ok bool, err error) {
+	switch r.kind {
+	case reachKind_Everywhere:
+		return domain.TaskQuery{AllProjects: true, AllBranches: true, IncludeDone: true}, true, nil
+	case reachKind_InboxOnly, reachKind_InboxList:
+		return domain.TaskQuery{ProjectID: domain.ProjectID_Inbox, AllBranches: true, IncludeDone: true}, true, nil
+	case reachKind_Project:
+		return domain.TaskQuery{
+			ProjectID: r.projectID, AllBranches: r.allBranches, Branch: r.branch, IncludeDone: true,
+		}, true, nil
+	case reachKind_Untracked:
+		return domain.TaskQuery{}, false, nil
+	default:
+		return domain.TaskQuery{}, false, fmt.Errorf("%w: unknown task reach %d", domain.ErrInvalidInput, r.kind)
+	}
+}
+
+// resolveOne finds the one task in names, within its reach.
+func resolveOne(ctx context.Context, l locator, tasks domain.TaskRepository, in TaskRefs) (domain.Task, error) {
+	if err := requireOneRef(in); err != nil {
+		return domain.Task{}, err
+	}
+	r, err := l.reach(ctx, in)
+	if err != nil {
+		return domain.Task{}, err
+	}
+	found, err := resolveTasks(ctx, tasks, in.Refs, r)
+	if err != nil {
+		return domain.Task{}, err
+	}
+	return found[0], nil
+}
+
+// resolveTasks finds the tasks that refs name. Each ref is a task number or a
+// UUID prefix that r allows. If any ref fails, no task is returned.
 func resolveTasks(ctx context.Context, tasks domain.TaskRepository, refs []string, r reach) ([]domain.Task, error) {
 	if len(refs) == 0 {
 		return nil, fmt.Errorf("%w: no task given", domain.ErrInvalidInput)
@@ -255,6 +319,19 @@ func nextShortID(ctx context.Context, tasks domain.TaskRepository) (domain.Short
 		return 0, err
 	}
 	return maxID + 1, nil
+}
+
+// normalizeTitle trims a task's title and rejects an empty or multi-line one.
+func normalizeTitle(s string) (string, error) {
+	title := strings.TrimSpace(s)
+	if title == "" {
+		return "", fmt.Errorf("%w: the task text is empty", domain.ErrInvalidInput)
+	}
+	// A title is one line: `ndo edit` writes each task on a single line.
+	if strings.ContainsAny(title, "\r\n") {
+		return "", fmt.Errorf("%w: the task title must be one line; put the rest in the description (-m)", domain.ErrInvalidInput)
+	}
+	return title, nil
 }
 
 // validateBranchName rejects names that cannot be a git branch.

@@ -58,9 +58,13 @@ func runAsCLI() int {
 }
 
 // openWith wires the services like main does, with a fake editor.
-func openWith(editor domain.Editor) func(context.Context, config.Config) (cmd.Services, error) {
-	return func(ctx context.Context, cfg config.Config) (cmd.Services, error) {
-		store, err := repository.Open(ctx, cfg.DBPath)
+func openWith(editor domain.Editor) func(context.Context, config.Config, cmd.OpenMode) (cmd.Services, error) {
+	return func(ctx context.Context, cfg config.Config, mode cmd.OpenMode) (cmd.Services, error) {
+		open := repository.Open
+		if mode == cmd.OpenMode_ReadOnly {
+			open = repository.OpenReadOnly
+		}
+		store, err := open(ctx, cfg.DBPath)
 		if err != nil {
 			return cmd.Services{}, err
 		}
@@ -316,8 +320,9 @@ func TestRun_JSON(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal([]byte(r.stdout), &added))
 	assert.ElementsMatch(t,
-		[]string{"id", "projectId", "branch", "text", "actor", "createdAt", "doneAt"},
+		[]string{"id", "projectId", "branch", "text", "description", "actor", "createdAt", "doneAt"},
 		keys(added.Task), "the JSON task fields are a contract")
+	assert.Nil(t, added.Task["description"], "no description is null")
 	assert.Equal(t, "main", added.Task["branch"])
 	assert.Equal(t, "human", added.Task["actor"])
 	assert.Nil(t, added.Task["doneAt"])
@@ -564,4 +569,405 @@ func TestRun_ConcurrentProcesses(t *testing.T) {
 		numbers[number] = true
 	}
 	assert.Len(t, numbers, processes)
+}
+
+func TestRun_Description(t *testing.T) {
+	h := newHarness(t)
+	h.dir = testutil.NewRepoWithCommit(t, "proj")
+
+	r := h.run("add", "-m", "Why.\n\n- [ ] step one\n- [ ] step two", "with", "body")
+	require.Equal(t, 0, r.code, r.stderr)
+	assert.Equal(t, "added 1: with body ≡\n", r.stdout)
+	require.Equal(t, 0, h.run("add", "--actor", "agent", "-b", "plain").code)
+	require.Equal(t, 0, h.run("add", "-i", "in the inbox").code)
+
+	t.Run("list marks tasks with a description", func(t *testing.T) {
+		r := h.run("list")
+		require.Equal(t, 0, r.code, r.stderr)
+		assert.Equal(t, "proj\n  1  with body ≡\n  2  plain  @main (agent)\n", r.stdout)
+	})
+
+	t.Run("list --json carries the description", func(t *testing.T) {
+		r := h.run("list", "--json")
+		require.Equal(t, 0, r.code, r.stderr)
+		var list struct {
+			Tasks []struct {
+				Text        string  `json:"text"`
+				Description *string `json:"description"`
+			} `json:"tasks"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(r.stdout), &list))
+		require.Len(t, list.Tasks, 2)
+		require.NotNil(t, list.Tasks[0].Description)
+		assert.Equal(t, "Why.\n\n- [ ] step one\n- [ ] step two", *list.Tasks[0].Description)
+		assert.Nil(t, list.Tasks[1].Description)
+	})
+
+	t.Run("show prints the whole task", func(t *testing.T) {
+		r := h.run("show", "1")
+		require.Equal(t, 0, r.code, r.stderr)
+		lines := strings.Split(r.stdout, "\n")
+		assert.Equal(t, "1  with body", lines[0])
+		assert.Contains(t, r.stdout, "\nlist:    proj\nstatus:  pending\nbranch:  shared\nactor:   human\ncreated: ")
+		assert.NotContains(t, r.stdout, "done:")
+		assert.True(t, strings.HasSuffix(r.stdout, "\n\nWhy.\n\n- [ ] step one\n- [ ] step two\n"), r.stdout)
+	})
+
+	t.Run("show of a done branch task", func(t *testing.T) {
+		require.Equal(t, 0, h.run("done", "2").code)
+		r := h.run("show", "2")
+		require.Equal(t, 0, r.code, r.stderr)
+		assert.Contains(t, r.stdout, "✓  plain\n")
+		assert.Contains(t, r.stdout, "\nstatus:  done\nbranch:  main\nactor:   agent\n")
+		assert.Contains(t, r.stdout, "\ndone:    ")
+		require.Equal(t, 0, h.run("undo", "2").code)
+	})
+
+	t.Run("show --json", func(t *testing.T) {
+		r := h.run("show", "--json", "1")
+		require.Equal(t, 0, r.code, r.stderr)
+		var shown struct {
+			Task map[string]any `json:"task"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(r.stdout), &shown))
+		assert.Equal(t, "with body", shown.Task["text"])
+		assert.Equal(t, "Why.\n\n- [ ] step one\n- [ ] step two", shown.Task["description"])
+	})
+
+	t.Run("update ticks the checklist", func(t *testing.T) {
+		r := h.run("update", "--json", "--actor", "agent", "1", "-m", "Why.\n\n- [x] step one\n- [ ] step two")
+		require.Equal(t, 0, r.code, r.stderr)
+		var updated struct {
+			Task map[string]any `json:"task"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(r.stdout), &updated))
+		assert.Equal(t, "Why.\n\n- [x] step one\n- [ ] step two", updated.Task["description"])
+		assert.Equal(t, "human", updated.Task["actor"], "updating keeps the creator")
+	})
+
+	t.Run("update the title", func(t *testing.T) {
+		r := h.run("update", "1", "-t", "renamed")
+		require.Equal(t, 0, r.code, r.stderr)
+		assert.Equal(t, "updated 1: renamed ≡\n", r.stdout)
+	})
+
+	t.Run("update -m \"\" clears the description", func(t *testing.T) {
+		r := h.run("update", "1", "-m", "")
+		require.Equal(t, 0, r.code, r.stderr)
+		assert.Equal(t, "updated 1: renamed\n", r.stdout)
+		r = h.run("show", "--json", "1")
+		require.Equal(t, 0, r.code, r.stderr)
+		assert.Contains(t, r.stdout, `"description": null`)
+	})
+
+	errorCases := []struct {
+		Name   string
+		Args   []string
+		Stderr string
+	}{
+		{Name: "update without a change", Args: []string{"update", "1"}, Stderr: "ndo: invalid input: nothing to update; give a new title or description"},
+		{Name: "update with an empty title", Args: []string{"update", "1", "-t", " "}, Stderr: "ndo: invalid input: the task text is empty"},
+		{Name: "update with a two-line title", Args: []string{"update", "1", "-t", "a\nb"}, Stderr: "ndo: invalid input: the task title must be one line"},
+		{Name: "add with a two-line title", Args: []string{"add", "a\nb"}, Stderr: "ndo: invalid input: the task title must be one line"},
+		{Name: "update without a task", Args: []string{"update", "-t", "x"}, Stderr: "ndo: accepts 1 arg(s), received 0"},
+		{Name: "show of two tasks", Args: []string{"show", "1", "2"}, Stderr: "ndo: accepts 1 arg(s), received 2"},
+		{Name: "show of an inbox number from a repository", Args: []string{"show", "3"}, Stderr: "is not in this list"},
+		{Name: "update of an inbox number from a repository", Args: []string{"update", "3", "-t", "x"}, Stderr: "is not in this list"},
+		{Name: "show -i of a project task", Args: []string{"show", "-i", "1"}, Stderr: "is not in the inbox"},
+	}
+	for i, tc := range errorCases {
+		t.Run(fmt.Sprintf("ERROR CASE %d: %s", i+1, tc.Name), func(t *testing.T) {
+			r := h.run(tc.Args...)
+			assert.Equal(t, 1, r.code)
+			assert.Contains(t, r.stderr, tc.Stderr)
+			assert.Empty(t, r.stdout)
+		})
+	}
+
+	t.Run("-i and -e reach the inbox number", func(t *testing.T) {
+		r := h.run("show", "-i", "3")
+		require.Equal(t, 0, r.code, r.stderr)
+		assert.True(t, strings.HasPrefix(r.stdout, "3  in the inbox\n"), r.stdout)
+		assert.Contains(t, r.stdout, "\nlist:    inbox\n")
+		r = h.run("update", "-e", "3", "-m", "body")
+		require.Equal(t, 0, r.code, r.stderr)
+		assert.Equal(t, "updated 3: in the inbox ≡\n", r.stdout)
+	})
+}
+
+func TestRun_EditDescription(t *testing.T) {
+	h := newHarness(t)
+	require.Equal(t, 0, h.run("add", "-m", "- [ ] step", "task").code)
+
+	var seen string
+	h.editor.Fn = func(doc string) string {
+		seen = doc
+		return strings.Replace(doc, "  - [ ] step\n", "  - [x] step\n", 1)
+	}
+	r := h.run("edit")
+	require.Equal(t, 0, r.code, r.stderr)
+	assert.Contains(t, seen, "-->\n  - [ ] step\n")
+	assert.Equal(t, "added 0, updated 1, removed 0\n", r.stdout)
+	r = h.run("show", "--json", "1")
+	require.Equal(t, 0, r.code, r.stderr)
+	assert.Contains(t, r.stdout, `"description": "- [x] step"`)
+}
+
+// complete runs the shell completion of args (the last one is the word being
+// completed) and returns the candidates, checking that files are never offered.
+func (h *harness) complete(t *testing.T, args ...string) []string {
+	t.Helper()
+	r := h.run(append([]string{"__complete"}, args...)...)
+	require.Equal(t, 0, r.code, r.stderr)
+	assert.NotContains(t, r.stderr, "ndo:", "completion prints no errors")
+	lines := strings.Split(strings.TrimSuffix(r.stdout, "\n"), "\n")
+	require.NotEmpty(t, lines)
+	assert.Equal(t, ":4", lines[len(lines)-1], "ShellCompDirectiveNoFileComp")
+	return lines[:len(lines)-1]
+}
+
+func TestRun_CompleteTasks(t *testing.T) {
+	h := newHarness(t)
+	repo := testutil.NewRepoWithCommit(t, "proj")
+	h.dir = repo
+	require.Equal(t, 0, h.run("add", "-m", "body", "shared").code) // 1
+	require.Equal(t, 0, h.run("add", "-b", "on main").code)        // 2
+	testutil.Git(t, repo, "checkout", "-q", "-b", "other")
+	require.Equal(t, 0, h.run("add", "-b", "on other").code) // 3
+	testutil.Git(t, repo, "checkout", "-q", "main")
+	require.Equal(t, 0, h.run("add", "-i", "inbox task").code) // 4
+	require.Equal(t, 0, h.run("add", "finished").code)         // 5
+	require.Equal(t, 0, h.run("done", "5").code)
+	var finished struct {
+		Task struct {
+			ID string `json:"id"`
+		} `json:"task"`
+	}
+	r := h.run("show", "--json", "5")
+	require.NoError(t, json.Unmarshal([]byte(r.stdout), &finished))
+
+	testCases := []struct {
+		Name     string
+		Dir      string
+		Args     []string
+		Expected []string
+	}{
+		{Name: "done: pending tasks of this list", Args: []string{"done", ""},
+			Expected: []string{"1\tshared ≡", "2\ton main"}},
+		{Name: "done -a: every branch", Args: []string{"done", "-a", ""},
+			Expected: []string{"1\tshared ≡", "2\ton main", "3\ton other"}},
+		{Name: "done -i: the inbox", Args: []string{"done", "-i", ""},
+			Expected: []string{"4\tinbox task"}},
+		{Name: "done -e: everywhere", Args: []string{"done", "-e", ""},
+			Expected: []string{"1\tshared ≡", "2\ton main", "3\ton other", "4\tinbox task"}},
+		{Name: "done outside a repository: the inbox", Dir: t.TempDir(), Args: []string{"done", ""},
+			Expected: []string{"4\tinbox task"}},
+		{Name: "undo: completed tasks with a number", Args: []string{"undo", ""},
+			Expected: []string{"5\tfinished"}},
+		{Name: "show: pending and completed", Args: []string{"show", ""},
+			Expected: []string{"1\tshared ≡", "2\ton main", "5\tfinished"}},
+		{Name: "update: pending and completed", Args: []string{"update", ""},
+			Expected: []string{"1\tshared ≡", "2\ton main", "5\tfinished"}},
+		{Name: "rm: pending and completed", Args: []string{"rm", ""},
+			Expected: []string{"1\tshared ≡", "2\ton main", "5\tfinished"}},
+		{Name: "rm: a typed number is not offered again", Args: []string{"rm", "1", ""},
+			Expected: []string{"2\ton main", "5\tfinished"}},
+		{Name: "rm: a typed id prefix is not offered again", Args: []string{"rm", finished.Task.ID[:8], ""},
+			Expected: []string{"1\tshared ≡", "2\ton main"}},
+		{Name: "done -e: typed numbers are skipped", Args: []string{"done", "-e", "1", "4", ""},
+			Expected: []string{"2\ton main", "3\ton other"}},
+		{Name: "show takes one task", Args: []string{"show", "1", ""},
+			Expected: []string{}},
+		{Name: "update takes one task", Args: []string{"update", "1", ""},
+			Expected: []string{}},
+		{Name: "the typed start of a number", Args: []string{"show", "5"},
+			Expected: []string{"5\tfinished"}},
+		{Name: "a repository with no project offers nothing", Dir: testutil.NewRepoWithCommit(t, "empty"), Args: []string{"done", ""},
+			Expected: []string{}},
+	}
+	for i, tc := range testCases {
+		t.Run(fmt.Sprintf("CASE %d: %s", i+1, tc.Name), func(t *testing.T) {
+			h.dir = repo
+			if tc.Dir != "" {
+				h.dir = tc.Dir
+			}
+			assert.Equal(t, tc.Expected, h.complete(t, tc.Args...))
+		})
+	}
+}
+
+func TestRun_CompleteWithoutDatabase(t *testing.T) {
+	h := newHarness(t)
+	for _, command := range []string{"show", "update", "done", "undo", "rm"} {
+		assert.Empty(t, h.complete(t, command, ""), command)
+	}
+	_, err := os.Stat(filepath.Dir(h.env["NDO_DB"]))
+	assert.ErrorIs(t, err, os.ErrNotExist, "completion creates no database or folder")
+}
+
+func TestRun_CompleteBadSettingOffersNothing(t *testing.T) {
+	h := newHarness(t)
+	require.Equal(t, 0, h.run("add", "x").code)
+	h.env["NDO_ACTOR"] = "robot"
+	assert.Empty(t, h.complete(t, "done", ""))
+}
+
+func TestRun_CompleteDoesNotRenumber(t *testing.T) {
+	h := newHarness(t)
+	for _, text := range []string{"a", "b", "c"} {
+		require.Equal(t, 0, h.run("add", text).code)
+	}
+	require.Equal(t, 0, h.run("rm", "1").code)
+
+	for range 2 {
+		assert.Equal(t, []string{"2\tb", "3\tc"}, h.complete(t, "done", ""))
+	}
+	r := h.run("done", "3")
+	require.Equal(t, 0, r.code, r.stderr)
+	assert.Equal(t, "completed 3: c\n", r.stdout, "the numbers people saw still hold")
+
+	r = h.run("list")
+	require.Equal(t, 0, r.code, r.stderr)
+	assert.Equal(t, "inbox\n  1  b\n", r.stdout, "only a person's listing renumbers")
+	assert.Equal(t, []string{"1\tb"}, h.complete(t, "done", ""))
+}
+
+func TestRun_EditTask(t *testing.T) {
+	h := newHarness(t)
+	h.dir = testutil.NewRepoWithCommit(t, "proj")
+	require.Equal(t, 0, h.run("add", "-m", "- [ ] step", "title").code) // 1
+	require.Equal(t, 0, h.run("add", "-i", "inbox task").code)          // 2
+
+	t.Run("change title and description", func(t *testing.T) {
+		h.editor.Fn = func(doc string) string {
+			return strings.Replace(strings.Replace(doc, "title\n", "new title\n", 1), "- [ ] step", "- [x] step", 1)
+		}
+		r := h.run("edit", "1")
+		require.Equal(t, 0, r.code, r.stderr)
+		assert.Equal(t, "updated 1: new title ≡\n", r.stdout)
+		r = h.run("show", "--json", "1")
+		assert.Contains(t, r.stdout, `"description": "- [x] step"`)
+	})
+
+	t.Run("no changes", func(t *testing.T) {
+		h.editor.Fn = func(doc string) string { return doc }
+		r := h.run("edit", "1")
+		require.Equal(t, 0, r.code, r.stderr)
+		assert.Equal(t, "no changes\n", r.stdout)
+	})
+
+	t.Run("--json gives the task, also unchanged", func(t *testing.T) {
+		h.editor.Fn = func(doc string) string { return doc }
+		r := h.run("edit", "--json", "1")
+		require.Equal(t, 0, r.code, r.stderr)
+		var out struct {
+			Task map[string]any `json:"task"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(r.stdout), &out))
+		assert.Equal(t, "new title", out.Task["text"])
+	})
+
+	t.Run("an empty title changes nothing and keeps the file", func(t *testing.T) {
+		h.editor.Fn = func(doc string) string { return strings.Replace(doc, "new title\n", "\n", 1) }
+		r := h.run("edit", "1")
+		assert.Equal(t, 1, r.code)
+		assert.Contains(t, r.stderr, "the title is empty; nothing was changed, your edits are kept in ")
+		kept := strings.TrimSpace(r.stderr[strings.LastIndex(r.stderr, " ")+1:])
+		t.Cleanup(func() { _ = os.Remove(kept) })
+		_, err := os.Stat(kept)
+		assert.NoError(t, err)
+	})
+
+	errorCases := []struct {
+		Name   string
+		Args   []string
+		Stderr string
+	}{
+		{Name: "--done with an id", Args: []string{"edit", "-d", "1"}, Stderr: "ndo: --done does not apply to a single task"},
+		{Name: "--everywhere without an id", Args: []string{"edit", "-e"}, Stderr: "ndo: --everywhere needs a task id"},
+		{Name: "two ids", Args: []string{"edit", "1", "2"}, Stderr: "ndo: accepts at most 1 arg(s), received 2"},
+		{Name: "an inbox number from the repository", Args: []string{"edit", "2"}, Stderr: "is not in this list"},
+	}
+	for i, tc := range errorCases {
+		t.Run(fmt.Sprintf("ERROR CASE %d: %s", i+1, tc.Name), func(t *testing.T) {
+			h.editor.Fn = func(doc string) string { return doc }
+			r := h.run(tc.Args...)
+			assert.Equal(t, 1, r.code)
+			assert.Contains(t, r.stderr, tc.Stderr)
+		})
+	}
+
+	t.Run("-i and -e reach the inbox number", func(t *testing.T) {
+		h.editor.Fn = func(doc string) string { return strings.Replace(doc, "inbox task\n", "inbox task, edited\n", 1) }
+		r := h.run("edit", "-i", "2")
+		require.Equal(t, 0, r.code, r.stderr)
+		assert.Equal(t, "updated 2: inbox task, edited\n", r.stdout)
+		h.editor.Fn = func(doc string) string { return doc }
+		r = h.run("edit", "-e", "2")
+		require.Equal(t, 0, r.code, r.stderr)
+	})
+
+	t.Run("completion", func(t *testing.T) {
+		assert.Equal(t, []string{"1\tnew title ≡"}, h.complete(t, "edit", ""))
+		assert.Equal(t, []string{"2\tinbox task, edited"}, h.complete(t, "edit", "-i", ""))
+		assert.Empty(t, h.complete(t, "edit", "1", ""))
+	})
+}
+
+func TestRun_CompleteBranches(t *testing.T) {
+	h := newHarness(t)
+	repo := testutil.NewRepoWithCommit(t, "proj")
+	h.dir = repo
+	require.Equal(t, 0, h.run("add", "shared").code)
+	require.Equal(t, 0, h.run("add", "-b", "on main").code)
+	testutil.Git(t, repo, "checkout", "-q", "-b", "feature")
+	require.Equal(t, 0, h.run("add", "-b", "f1").code)
+	require.Equal(t, 0, h.run("add", "-b", "f2").code)
+	require.Equal(t, 0, h.run("add", "-b", "f3").code)
+	require.Equal(t, 0, h.run("done", "5").code)
+	testutil.Git(t, repo, "checkout", "-q", "-b", "empty")
+
+	for _, command := range []string{"share", "drop"} {
+		assert.Equal(t, []string{"feature\t2 pending", "main\t1 pending"}, h.complete(t, "branch", command, ""), command)
+	}
+	assert.Equal(t, []string{"feature\t2 pending"}, h.complete(t, "branch", "drop", "fe"))
+	assert.Empty(t, h.complete(t, "branch", "drop", "main", ""), "one branch only")
+
+	h.dir = t.TempDir()
+	assert.Empty(t, h.complete(t, "branch", "share", ""), "outside a repository")
+}
+
+func TestRun_CompleteProjects(t *testing.T) {
+	h := newHarness(t)
+	one := testutil.NewRepoWithCommit(t, "one")
+	two := testutil.NewRepoWithCommit(t, "two")
+	var ids []string
+	for _, dir := range []string{one, two} {
+		h.dir = dir
+		r := h.run("add", "--json", "x")
+		require.Equal(t, 0, r.code, r.stderr)
+		var out struct {
+			Task struct {
+				ProjectID string `json:"projectId"`
+			} `json:"task"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(r.stdout), &out))
+		ids = append(ids, out.Task.ProjectID)
+	}
+
+	got := h.complete(t, "project", "relink", "")
+	assert.ElementsMatch(t, []string{ids[0] + "\tone  " + one, ids[1] + "\ttwo  " + two}, got)
+	assert.Equal(t, []string{ids[1] + "\ttwo  " + two}, h.complete(t, "project", "relink", strings.ToUpper(ids[1][:6])))
+	assert.Empty(t, h.complete(t, "project", "relink", ids[0], ""), "one project only")
+}
+
+func TestRun_CompleteOthersWithoutDatabase(t *testing.T) {
+	h := newHarness(t)
+	h.dir = testutil.NewRepoWithCommit(t, "proj")
+	assert.Empty(t, h.complete(t, "branch", "share", ""))
+	assert.Empty(t, h.complete(t, "branch", "drop", ""))
+	assert.Empty(t, h.complete(t, "project", "relink", ""))
+	assert.Empty(t, h.complete(t, "edit", ""))
+	_, err := os.Stat(filepath.Dir(h.env["NDO_DB"]))
+	assert.ErrorIs(t, err, os.ErrNotExist, "completion creates no database or folder")
 }

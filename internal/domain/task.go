@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 )
@@ -50,14 +51,33 @@ type Task struct {
 	ShortID   ShortID
 	ProjectID ProjectID // ProjectID_Inbox for the personal inbox
 	Branch    Branch
-	Text      string
-	Actor     Actor
-	CreatedAt time.Time
-	DoneAt    time.Time // zero while the task is pending
+	Text      string // the title: one line
+	// Description is an optional Markdown body (background, acceptance
+	// criteria, a checklist); empty when the task has none. It is always
+	// held normalized (see NormalizeDescription).
+	Description string
+	Actor       Actor
+	CreatedAt   time.Time
+	DoneAt      time.Time // zero while the task is pending
 }
 
 // IsDone reports whether the task has been completed.
 func (t Task) IsDone() bool { return !t.DoneAt.IsZero() }
+
+// HasDescription reports whether the task has a description.
+func (t Task) HasDescription() bool { return t.Description != "" }
+
+// NormalizeDescription is the form a description is stored in: line endings
+// are "\n", trailing whitespace is removed from every line, and blank lines
+// at the start and end are dropped. Indentation is kept, so nested
+// checklists survive. A description of only whitespace becomes empty.
+func NormalizeDescription(s string) string {
+	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	for i, line := range lines {
+		lines[i] = strings.TrimRightFunc(line, unicode.IsSpace)
+	}
+	return strings.Trim(strings.Join(lines, "\n"), "\n")
+}
 
 // MinIDPrefixLen is the shortest UUID prefix accepted as a reference, so a
 // prefix cannot be confused with a short id typed by a person.

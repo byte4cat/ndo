@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -290,5 +291,278 @@ func TestEditUsecase_Edit_NewProject(t *testing.T) {
 	t.Run("repository without commits", func(t *testing.T) {
 		_, err := f.edit(t, usecase.EditInput{Dir: testutil.NewRepo(t, "fresh")}, nil)
 		assert.ErrorIs(t, err, domain.ErrNoCommits)
+	})
+}
+
+func TestEditUsecase_Edit_Descriptions(t *testing.T) {
+	ctx := context.Background()
+	f := newEditFixture(t)
+	addWith := func(text, description string) domain.Task {
+		t.Helper()
+		task, err := f.s.Tasks.Add(ctx, usecase.AddInput{
+			Dir: f.repo, Text: text, Description: description, Target: usecase.AddTarget_Default,
+			Actor: domain.Actor_Human, Now: f.clock.Now(),
+		})
+		require.NoError(t, err)
+		return task
+	}
+	checklist := "Why it matters.\n\n- [ ] first step\n  - [x] nested step\n- [ ] last step"
+	withList := addWith("has a checklist", checklist)
+	toChange := addWith("description changes", "old body")
+	toClear := addWith("description goes", "remove me")
+	toGain := addWith("gains a description", "")
+
+	t.Run("rendered indented under its task", func(t *testing.T) {
+		var seen string
+		result, err := f.edit(t, usecase.EditInput{}, func(doc string) string {
+			seen = doc
+			return doc
+		})
+		require.NoError(t, err)
+		assert.True(t, result.IsEmpty(), "an untouched document changes nothing")
+		assert.Contains(t, seen, lineOf(t, seen, "has a checklist")+"\n"+
+			"  Why it matters.\n\n  - [ ] first step\n    - [x] nested step\n  - [ ] last step\n")
+	})
+
+	result, err := f.edit(t, usecase.EditInput{}, func(doc string) string {
+		doc = strings.Replace(doc, "  old body\n", "  new body\n  - [ ] added step\n", 1)
+		doc = strings.Replace(doc, "  remove me\n", "", 1)
+		doc = strings.Replace(doc, lineOf(t, doc, "gains a description")+"\n",
+			lineOf(t, doc, "gains a description")+"\n  fresh body\n\n  second paragraph\n", 1)
+		return doc + "- [ ] brand new\n  new task body\n  - [ ] not a task\n\n- [ ] also new\n"
+	})
+	require.NoError(t, err)
+
+	testCases := []struct {
+		Name  string
+		Check func(t *testing.T)
+	}{
+		{Name: "checklist in a description stays", Check: func(t *testing.T) {
+			got := f.get(t, withList.ID)
+			assert.Equal(t, checklist, got.Description)
+		}},
+		{Name: "changed description", Check: func(t *testing.T) {
+			assert.Equal(t, "new body\n- [ ] added step", f.get(t, toChange.ID).Description)
+		}},
+		{Name: "cleared description", Check: func(t *testing.T) {
+			assert.Empty(t, f.get(t, toClear.ID).Description)
+		}},
+		{Name: "new description keeps its blank line", Check: func(t *testing.T) {
+			assert.Equal(t, "fresh body\n\nsecond paragraph", f.get(t, toGain.ID).Description)
+		}},
+		{Name: "only the edited tasks are updated", Check: func(t *testing.T) {
+			var ids []domain.TaskID
+			for _, task := range result.Updated {
+				ids = append(ids, task.ID)
+			}
+			assert.ElementsMatch(t, []domain.TaskID{toChange.ID, toClear.ID, toGain.ID}, ids)
+		}},
+		{Name: "a checklist under a new task is its description, not a task", Check: func(t *testing.T) {
+			require.Len(t, result.Added, 2)
+			assert.Equal(t, "brand new", result.Added[0].Text)
+			assert.Equal(t, "new task body\n- [ ] not a task", result.Added[0].Description)
+			assert.Equal(t, "also new", result.Added[1].Text)
+			assert.Empty(t, result.Added[1].Description)
+		}},
+	}
+	for i, tc := range testCases {
+		t.Run(fmt.Sprintf("CASE %d: %s", i+1, tc.Name), tc.Check)
+	}
+}
+
+func TestEditUsecase_Edit_DescriptionChangedMeanwhile(t *testing.T) {
+	ctx := context.Background()
+	f := newEditFixture(t)
+	task, err := f.s.Tasks.Add(ctx, usecase.AddInput{
+		Dir: f.repo, Text: "title", Description: "- [ ] step", Target: usecase.AddTarget_Default,
+		Actor: domain.Actor_Human, Now: f.clock.Now(),
+	})
+	require.NoError(t, err)
+
+	_, err = f.edit(t, usecase.EditInput{}, func(doc string) string {
+		// An agent ticks the checklist while the person rewords the title.
+		agentBody := "- [x] step"
+		_, err := f.s.Tasks.Update(ctx, usecase.UpdateInput{
+			Task: usecase.TaskRefs{Refs: []string{string(task.ID)}, Scope: usecase.ListScope_Everywhere}, Description: &agentBody,
+		})
+		require.NoError(t, err)
+		return strings.Replace(doc, "] title <!--", "] new title <!--", 1)
+	})
+	require.NoError(t, err)
+
+	got := f.get(t, task.ID)
+	assert.Equal(t, "new title", got.Text)
+	assert.Equal(t, "- [x] step", got.Description, "the untouched description keeps the agent's change")
+}
+
+func TestEditUsecase_EditTask(t *testing.T) {
+	ctx := context.Background()
+	refs := func(task domain.Task) usecase.TaskRefs {
+		return usecase.TaskRefs{Refs: []string{string(task.ID)}, Scope: usecase.ListScope_Everywhere}
+	}
+	newTask := func(t *testing.T, f *editFixture, description string) domain.Task {
+		t.Helper()
+		task, err := f.s.Tasks.Add(ctx, usecase.AddInput{
+			Dir: f.repo, Text: "title", Description: description, Target: usecase.AddTarget_Default,
+			Actor: domain.Actor_Human, Now: f.clock.Now(),
+		})
+		require.NoError(t, err)
+		return task
+	}
+
+	t.Run("the document is the title, a blank line and the description", func(t *testing.T) {
+		f := newEditFixture(t)
+		task := newTask(t, f, "- [ ] step")
+		var seen string
+		f.editor.Fn = func(doc string) string { seen = doc; return doc }
+		result, err := f.s.Edit.EditTask(ctx, refs(task))
+		require.NoError(t, err)
+		assert.True(t, strings.HasPrefix(seen, "title\n\n- [ ] step\n\n<!--"), seen)
+		assert.False(t, result.Changed, "an untouched document changes nothing")
+		assert.Equal(t, task, result.Task)
+		_, err = os.Stat(f.editor.Paths[0])
+		assert.ErrorIs(t, err, os.ErrNotExist, "the document is removed")
+	})
+
+	testCases := []struct {
+		Name                string
+		Description         string
+		Change              func(doc string) string
+		ExpectedTitle       string
+		ExpectedDescription string
+		ExpectedChanged     bool
+	}{
+		{Name: "title", Description: "body",
+			Change:        func(doc string) string { return strings.Replace(doc, "title\n", "new title\n", 1) },
+			ExpectedTitle: "new title", ExpectedDescription: "body", ExpectedChanged: true},
+		{Name: "description", Description: "body",
+			Change:        func(doc string) string { return strings.Replace(doc, "body\n", "- [x] new body\n  - [ ] nested\n", 1) },
+			ExpectedTitle: "title", ExpectedDescription: "- [x] new body\n  - [ ] nested", ExpectedChanged: true},
+		{Name: "description cleared", Description: "body",
+			Change:        func(doc string) string { return strings.Replace(doc, "body\n", "", 1) },
+			ExpectedTitle: "title", ExpectedDescription: "", ExpectedChanged: true},
+		{Name: "description added", Description: "",
+			Change:        func(doc string) string { return strings.Replace(doc, "title\n\n", "title\n\nfresh\n\nsecond\n", 1) },
+			ExpectedTitle: "title", ExpectedDescription: "fresh\n\nsecond", ExpectedChanged: true},
+		{Name: "comments are ignored, also inside the description", Description: "a\nb",
+			Change: func(doc string) string {
+				return "<!-- note -->\n" + strings.Replace(doc, "a\nb\n", "a\n<!-- between -->\nb <!-- inline -->\n", 1)
+			},
+			ExpectedTitle: "title", ExpectedDescription: "a\nb", ExpectedChanged: false},
+		{Name: "help removed", Description: "body",
+			Change:        func(doc string) string { return doc[:strings.Index(doc, "<!--")] },
+			ExpectedTitle: "title", ExpectedDescription: "body", ExpectedChanged: false},
+		{Name: "spaces around the title", Description: "body",
+			Change:        func(doc string) string { return "  " + strings.Replace(doc, "title\n", "title  \n", 1) },
+			ExpectedTitle: "title", ExpectedDescription: "body", ExpectedChanged: false},
+	}
+	for i, tc := range testCases {
+		t.Run(fmt.Sprintf("CASE %d: %s", i+1, tc.Name), func(t *testing.T) {
+			f := newEditFixture(t)
+			task := newTask(t, f, tc.Description)
+			f.editor.Fn = tc.Change
+			result, err := f.s.Edit.EditTask(ctx, refs(task))
+			require.NoError(t, err)
+			assert.Equal(t, tc.ExpectedChanged, result.Changed)
+			got := f.get(t, task.ID)
+			assert.Equal(t, got, result.Task)
+			assert.Equal(t, tc.ExpectedTitle, got.Text)
+			assert.Equal(t, tc.ExpectedDescription, got.Description)
+		})
+	}
+
+	formatCases := []struct {
+		Name   string
+		Change func(doc string) string
+		Reason string
+	}{
+		{Name: "empty title", Change: func(doc string) string { return strings.Replace(doc, "title\n", "\n", 1) }, Reason: "line 1: the title is empty"},
+		{Name: "blank first line", Change: func(doc string) string { return "\n" + doc }, Reason: "line 1: the title is empty"},
+		{Name: "nothing left", Change: func(string) string { return "<!-- only a comment -->\n" }, Reason: "the title is empty"},
+		{Name: "two-line title", Change: func(doc string) string { return strings.Replace(doc, "title\n\n", "title\nmore title\n\n", 1) },
+			Reason: "line 2: the title must be one line"},
+		{Name: "unclosed comment", Change: func(doc string) string { return doc + "<!-- oops\n" }, Reason: "is never closed"},
+	}
+	for i, tc := range formatCases {
+		t.Run(fmt.Sprintf("FORMAT CASE %d: %s", i+1, tc.Name), func(t *testing.T) {
+			f := newEditFixture(t)
+			task := newTask(t, f, "body")
+			var edited string
+			f.editor.Fn = func(doc string) string {
+				// Also change the description: it must not be applied either.
+				edited = tc.Change(strings.Replace(doc, "body\n", "changed\n", 1))
+				return edited
+			}
+			_, err := f.s.Edit.EditTask(ctx, refs(task))
+			var formatErr *domain.EditFormatError
+			require.ErrorAs(t, err, &formatErr)
+			assert.Contains(t, err.Error(), tc.Reason)
+			kept, readErr := os.ReadFile(formatErr.KeptPath)
+			require.NoError(t, readErr)
+			assert.Equal(t, edited, string(kept), "the person's edits are kept")
+			assert.Equal(t, task, f.get(t, task.ID), "nothing is applied")
+		})
+	}
+
+	t.Run("an agent's description change while the editor is open survives", func(t *testing.T) {
+		f := newEditFixture(t)
+		task := newTask(t, f, "- [ ] step")
+		f.editor.Fn = func(doc string) string {
+			ticked := "- [x] step"
+			_, err := f.s.Tasks.Update(ctx, usecase.UpdateInput{Task: refs(task), Description: &ticked})
+			require.NoError(t, err)
+			return strings.Replace(doc, "title\n", "new title\n", 1)
+		}
+		result, err := f.s.Edit.EditTask(ctx, refs(task))
+		require.NoError(t, err)
+		assert.True(t, result.Changed)
+		got := f.get(t, task.ID)
+		assert.Equal(t, "new title", got.Text)
+		assert.Equal(t, "- [x] step", got.Description)
+		assert.Equal(t, got, result.Task)
+	})
+
+	t.Run("a task deleted while the editor is open", func(t *testing.T) {
+		f := newEditFixture(t)
+		task := newTask(t, f, "")
+		f.editor.Fn = func(doc string) string {
+			_, err := f.s.Tasks.Remove(ctx, refs(task))
+			require.NoError(t, err)
+			return strings.Replace(doc, "title\n", "new title\n", 1)
+		}
+		_, err := f.s.Edit.EditTask(ctx, refs(task))
+		assert.ErrorIs(t, err, domain.ErrTaskNotFound)
+		assert.Contains(t, err.Error(), "your edits are kept in ")
+	})
+
+	t.Run("reach", func(t *testing.T) {
+		f := newEditFixture(t)
+		inProject := newTask(t, f, "")
+		inbox := add(t, f.s, f.clock, f.repo, usecase.AddTarget_Inbox, "inbox")
+		f.editor.Fn = func(doc string) string { return doc }
+		cases := []struct {
+			Name string
+			Refs usecase.TaskRefs
+			Want domain.TaskID
+			Err  error
+		}{
+			{Name: "number on the list", Refs: usecase.TaskRefs{Dir: f.repo, Refs: []string{strconv.Itoa(int(inProject.ShortID))}}, Want: inProject.ID},
+			{Name: "inbox number from the repository", Refs: usecase.TaskRefs{Dir: f.repo, Refs: []string{strconv.Itoa(int(inbox.ShortID))}}, Err: domain.ErrTaskNotFound},
+			{Name: "inbox number with -i", Refs: usecase.TaskRefs{Dir: f.repo, Refs: []string{strconv.Itoa(int(inbox.ShortID))}, Scope: usecase.ListScope_Inbox}, Want: inbox.ID},
+			{Name: "uuid reaches any list", Refs: usecase.TaskRefs{Dir: f.repo, Refs: []string{string(inbox.ID)}}, Want: inbox.ID},
+			{Name: "-i refuses a project task", Refs: usecase.TaskRefs{Dir: f.repo, Refs: []string{string(inProject.ID)}, Scope: usecase.ListScope_Inbox}, Err: domain.ErrTaskNotFound},
+			{Name: "two tasks", Refs: usecase.TaskRefs{Dir: f.repo, Refs: []string{string(inProject.ID), string(inbox.ID)}}, Err: domain.ErrInvalidInput},
+		}
+		for i, tc := range cases {
+			t.Run(fmt.Sprintf("CASE %d: %s", i+1, tc.Name), func(t *testing.T) {
+				result, err := f.s.Edit.EditTask(ctx, tc.Refs)
+				if tc.Err != nil {
+					assert.ErrorIs(t, err, tc.Err)
+					return
+				}
+				require.NoError(t, err)
+				assert.Equal(t, tc.Want, result.Task.ID)
+			})
+		}
 	})
 }

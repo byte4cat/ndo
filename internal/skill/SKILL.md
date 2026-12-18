@@ -11,7 +11,7 @@ ndo keeps one to-do list per git repository, shared by every clone and worktree,
 
 - If `mcp__todo__*` tools are available (the /todo mod is on), use them and do not run `ndo` yourself.
 - Check that ndo is installed: `command -v ndo || test -x ~/go/bin/ndo`. If neither exists, tell the user and stop; do not install it unless asked.
-- Never run `ndo edit`: it opens an editor and waits for a person.
+- Never run `ndo edit`, with or without a task id: it opens an editor and waits for a person. Use `ndo update` to change a title or description.
 
 ## Always
 
@@ -30,7 +30,9 @@ ndo list --json -d       # include completed tasks
 ndo list --json -i       # the personal inbox
 ```
 
-`list --json` returns `{tasks, projects, staleBranches, scope, currentProject, currentBranch}`. Each task has `id`, `projectId` (null for the inbox), `branch` (null when shared), `text`, `actor` (`human` or `agent`), `createdAt`, `doneAt` (null while pending).
+`list --json` returns `{tasks, projects, staleBranches, scope, currentProject, currentBranch}`. Each task has `id`, `projectId` (null for the inbox), `branch` (null when shared), `text` (the title), `description` (Markdown, null when there is none), `actor` (`human` or `agent`), `createdAt`, `doneAt` (null while pending).
+
+`ndo show --json <uuid>` returns `{task}`, the same task fields, for one task.
 
 `scope` says where the tasks came from:
 
@@ -45,11 +47,17 @@ ndo list --json -i       # the personal inbox
 ndo add --json --actor agent -- "text"        # shared by every branch of this repository
 ndo add --json --actor agent -b -- "text"     # this branch only
 ndo add --json --actor agent -i -- "text"     # the personal inbox
+ndo add --json --actor agent -m "description" -- "title"
+ndo update --json --actor agent <uuid> -t "new title"
+ndo update --json --actor agent <uuid> -m "new description"   # -m "" removes it
 ndo done --json --actor agent <uuid>...
 ndo undo --json --actor agent <uuid>...
 ndo remove --json --actor agent <uuid>...
 ```
 
+- Keep the title (`text`) to one short line. Put the background, the acceptance criteria and the steps in the description, the steps as a Markdown checklist (`- [ ] step`); there are no sub-tasks.
+- To tick a checklist item, `show` the task, then `update -m` with the whole description, the item changed to `- [x]`. `update` replaces the description, so start from the current one.
+- `update` works on any item, including items a person created.
 - Add shared items on the repository's default branch, and branch-only items for work that belongs to a feature branch.
 - Completing or reopening any item is fine, including items a person created.
 - **Before removing an item whose `actor` is `human`, ask the user and wait for a yes.** Remove your own items freely. Prefer `done` over `remove` for finished work.

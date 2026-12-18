@@ -7,6 +7,8 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -65,6 +67,28 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	return &Store{db: db}, nil
 }
 
+// OpenReadOnly opens the existing database at path without changing it: it
+// creates no folder or lock and runs no migration, and every write fails.
+// It returns ErrNotFound when the database does not exist. Shell completion
+// uses it, which must neither create a database nor wait for a writer.
+func OpenReadOnly(ctx context.Context, path string) (*Store, error) {
+	if _, err := os.Stat(path); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("open database %s: %w", path, domain.ErrNotFound)
+		}
+		return nil, fmt.Errorf("open database %s: %w", path, err)
+	}
+	db, err := sql.Open("sqlite", readOnlyDSN(path))
+	if err != nil {
+		return nil, fmt.Errorf("open database %s: %w", path, err)
+	}
+	if err := db.PingContext(ctx); err != nil {
+		closeQuietly(db)
+		return nil, fmt.Errorf("open database %s: %w", path, err)
+	}
+	return &Store{db: db}, nil
+}
+
 // Close closes the database.
 func (s *Store) Close() error {
 	if err := s.db.Close(); err != nil {
@@ -86,6 +110,19 @@ func dsn(path string) string {
 		"_pragma=synchronous(NORMAL)",
 	}
 	return path + "?" + strings.Join(params, "&")
+}
+
+// readOnlyDSN is a SQLite URI (modernc.org/sqlite passes "file:" names to
+// SQLite whole) that opens path read-only; query_only also refuses writes
+// the read-only mode would let through, such as to temporary tables.
+func readOnlyDSN(path string) string {
+	params := []string{
+		"mode=ro",
+		fmt.Sprintf("_busy_timeout=%d", busyTimeoutMillis),
+		"_pragma=query_only(1)",
+	}
+	u := url.URL{Scheme: "file", Path: path, RawQuery: strings.Join(params, "&")}
+	return u.String()
 }
 
 func migrateUp(db *sql.DB) error {

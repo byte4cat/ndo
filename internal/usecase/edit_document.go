@@ -16,6 +16,8 @@ import (
 //
 //	## shared
 //	- [ ] pending task <!-- id:<uuid> -->
+//	  Its description: the lines under a task indented by two spaces.
+//	  - [ ] a checklist item of the description, not a task
 //
 //	## branch feature-x
 //	- [x] completed task <!-- id:<uuid> -->
@@ -114,6 +116,8 @@ func parseSection(header string, kind docKind) (section, error) {
 const editHelp = `<!--
   "- [ ] text" is pending, "- [x] text" is done.
   Delete a line to delete the task. Add a line without an id to add a task.
+  Lines indented by two spaces under a task are its description;
+  "- [ ]" there is a checklist item, not a task.
   Move a line to another section to change its branch; add a
   "## branch <name>" section for a branch that is not listed.
   Comments like this one are ignored. Save and quit to apply; quit without
@@ -122,12 +126,16 @@ const editHelp = `<!--
 
 var idMarker = regexp.MustCompile(`\s*<!--\s*id:([0-9a-fA-F-]{36})\s*-->\s*$`)
 
-// docItem is one task line of the document.
+// descriptionIndent starts every description line in the document.
+const descriptionIndent = "  "
+
+// docItem is one task line of the document and the description under it.
 type docItem struct {
-	ID     domain.TaskID // empty for a line the person added
-	Done   bool
-	Branch domain.Branch
-	Text   string
+	ID          domain.TaskID // empty for a line the person added
+	Done        bool
+	Branch      domain.Branch
+	Text        string
+	Description string // normalized
 }
 
 // docLayout is what the document shows.
@@ -178,9 +186,39 @@ func renderDocument(layout docLayout, tasks []domain.Task) (string, error) {
 				box = "x"
 			}
 			fmt.Fprintf(&b, "- [%s] %s <!-- id:%s -->\n", box, t.Text, t.ID)
+			writeDescription(&b, t.Description)
 		}
 	}
 	return b.String(), nil
+}
+
+// writeDescription writes a description under its task line, indented;
+// blank lines stay blank so editors do not strip them as trailing spaces.
+func writeDescription(b *strings.Builder, description string) {
+	if description == "" {
+		return
+	}
+	for _, line := range strings.Split(description, "\n") {
+		if line != "" {
+			b.WriteString(descriptionIndent)
+		}
+		b.WriteString(line)
+		b.WriteString("\n")
+	}
+}
+
+// isDescriptionLine reports whether raw, a line under a task, belongs to the
+// task's description: it is indented and not blank.
+func isDescriptionLine(raw string) bool {
+	return (strings.HasPrefix(raw, " ") || strings.HasPrefix(raw, "\t")) && strings.TrimSpace(raw) != ""
+}
+
+// unindent removes the description indent: two spaces, or else one tab or space.
+func unindent(raw string) string {
+	if rest, ok := strings.CutPrefix(raw, descriptionIndent); ok {
+		return rest
+	}
+	return raw[1:]
 }
 
 // docBranches returns the branch sections to show: the current branch and
@@ -211,8 +249,13 @@ func (e *lineError) Error() string { return fmt.Sprintf("line %d: %s", e.line, e
 // was rendered with; an id outside it is an error.
 func parseDocument(text string, kind docKind, known map[domain.TaskID]bool) ([]docItem, error) {
 	var items []docItem
+	// descriptions[i] collects the raw description lines of items[i].
+	var descriptions [][]string
 	seen := map[domain.TaskID]int{}
 	inSection, inComment := false, false
+	// inDescription is true from a task line until the next line that is
+	// neither blank nor indented.
+	inDescription := false
 	var branch domain.Branch
 	for i, raw := range strings.Split(text, "\n") {
 		lineNo := i + 1
@@ -220,6 +263,18 @@ func parseDocument(text string, kind docKind, known map[domain.TaskID]bool) ([]d
 		if inComment {
 			inComment = !strings.Contains(line, "-->")
 			continue
+		}
+		if inDescription {
+			last := len(descriptions) - 1
+			switch {
+			case line == "":
+				descriptions[last] = append(descriptions[last], "")
+				continue
+			case isDescriptionLine(raw):
+				descriptions[last] = append(descriptions[last], unindent(strings.TrimRight(raw, "\r")))
+				continue
+			}
+			inDescription = false
 		}
 		switch {
 		case line == "":
@@ -259,9 +314,14 @@ func parseDocument(text string, kind docKind, known map[domain.TaskID]bool) ([]d
 		}
 		item.Branch = branch
 		items = append(items, item)
+		descriptions = append(descriptions, nil)
+		inDescription = true
 	}
 	if inComment {
 		return nil, &lineError{line: strings.Count(text, "\n") + 1, reason: "comment \"<!--\" is never closed"}
+	}
+	for i := range items {
+		items[i].Description = domain.NormalizeDescription(strings.Join(descriptions[i], "\n"))
 	}
 	return items, nil
 }
@@ -285,4 +345,110 @@ func parseItem(line string) (docItem, error) {
 		return docItem{}, fmt.Errorf("task text is empty; delete the line to delete the task")
 	}
 	return item, nil
+}
+
+// The document `ndo edit <id>` opens for one task:
+//
+//	<title>
+//
+//	<description, as many lines as it has>
+//
+//	<!-- help -->
+
+const taskEditHelp = `<!--
+  The first line is the title, one line. The description starts after a
+  blank line; leave it empty to remove it.
+  Comments like this one are ignored. Save and quit to apply; quit without
+  saving to change nothing.
+-->`
+
+func renderTaskDocument(t domain.Task) string {
+	var b strings.Builder
+	b.WriteString(t.Text)
+	b.WriteString("\n\n")
+	if t.HasDescription() {
+		b.WriteString(t.Description)
+		b.WriteString("\n\n")
+	}
+	b.WriteString(taskEditHelp)
+	b.WriteString("\n")
+	return b.String()
+}
+
+// docLine is a line of an edited document with its comments removed.
+type docLine struct {
+	number int // 1-based, in the edited document
+	text   string
+}
+
+// stripComments removes "<!-- -->" comments. A line that held only comments
+// is dropped, so a comment between description lines adds no blank line.
+func stripComments(text string) ([]docLine, error) {
+	var lines []docLine
+	inComment, commentStart := false, 0
+	for i, raw := range strings.Split(text, "\n") {
+		raw = strings.TrimRight(raw, "\r")
+		var kept strings.Builder
+		hadComment := inComment
+		rest := raw
+		for rest != "" {
+			if inComment {
+				end := strings.Index(rest, "-->")
+				if end < 0 {
+					rest = ""
+					break
+				}
+				rest = rest[end+len("-->"):]
+				inComment = false
+				continue
+			}
+			start := strings.Index(rest, "<!--")
+			if start < 0 {
+				kept.WriteString(rest)
+				break
+			}
+			kept.WriteString(rest[:start])
+			rest = rest[start+len("<!--"):]
+			inComment, hadComment, commentStart = true, true, i+1
+		}
+		if hadComment && strings.TrimSpace(kept.String()) == "" {
+			continue
+		}
+		lines = append(lines, docLine{number: i + 1, text: kept.String()})
+	}
+	if inComment {
+		return nil, &lineError{line: commentStart, reason: "comment \"<!--\" is never closed"}
+	}
+	return lines, nil
+}
+
+// parseTaskDocument reads an edited one-task document: the title, then a
+// blank line, then the description.
+func parseTaskDocument(text string) (title, description string, err error) {
+	lines, err := stripComments(text)
+	if err != nil {
+		return "", "", err
+	}
+	// The first line is the title even when blank: skipping blank lines
+	// would make the description's first line the title.
+	if len(lines) == 0 || strings.TrimSpace(lines[0].text) == "" {
+		line := 1
+		if len(lines) > 0 {
+			line = lines[0].number
+		}
+		return "", "", &lineError{line: line, reason: "the title is empty"}
+	}
+	if title, err = normalizeTitle(lines[0].text); err != nil {
+		return "", "", &lineError{line: lines[0].number, reason: err.Error()}
+	}
+	rest := lines[1:]
+	if len(rest) > 0 && strings.TrimSpace(rest[0].text) != "" {
+		return "", "", &lineError{line: rest[0].number,
+			reason: "the title must be one line; leave a blank line before the description"}
+	}
+	texts := make([]string, 0, len(rest))
+	for _, l := range rest {
+		texts = append(texts, l.text)
+	}
+	return title, domain.NormalizeDescription(strings.Join(texts, "\n")), nil
 }

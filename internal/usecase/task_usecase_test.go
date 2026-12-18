@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -438,4 +439,202 @@ func TestTaskUsecase_ConcurrentAdds(t *testing.T) {
 	list, err := services[0].Projects.List(ctx)
 	require.NoError(t, err)
 	assert.Len(t, list.Projects, 1, "the repository must become exactly one project")
+}
+
+func TestTaskUsecase_Add_Description(t *testing.T) {
+	ctx := context.Background()
+	s := testutil.NewServices(t, testutil.DBPath(t), &testutil.FakeEditor{})
+	clock := testutil.NewClock()
+
+	testCases := []struct {
+		Name        string
+		Description string
+		Expected    string
+	}{
+		{Name: "none", Description: "", Expected: ""},
+		{Name: "checklist keeps its indentation", Description: "why\n\n- [ ] one\n  - [ ] nested", Expected: "why\n\n- [ ] one\n  - [ ] nested"},
+		{Name: "outer blank lines and trailing spaces go", Description: "\n\r\nbody  \r\n\n", Expected: "body"},
+		{Name: "only whitespace is none", Description: " \n\t\n", Expected: ""},
+	}
+	for i, tc := range testCases {
+		t.Run(fmt.Sprintf("CASE %d: %s", i+1, tc.Name), func(t *testing.T) {
+			task, err := s.Tasks.Add(ctx, usecase.AddInput{
+				Dir: t.TempDir(), Text: "title", Description: tc.Description,
+				Target: usecase.AddTarget_Inbox, Actor: domain.Actor_Human, Now: clock.Now(),
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tc.Expected, task.Description)
+			stored, err := s.TaskRepo.Get(ctx, task.ID)
+			require.NoError(t, err)
+			assert.Equal(t, tc.Expected, stored.Description)
+		})
+	}
+}
+
+func TestTaskUsecase_Show(t *testing.T) {
+	ctx := context.Background()
+	s := testutil.NewServices(t, testutil.DBPath(t), &testutil.FakeEditor{})
+	clock := testutil.NewClock()
+	repo := testutil.NewRepoWithCommit(t, "proj")
+	inProject := add(t, s, clock, repo, usecase.AddTarget_Default, "in project")
+	inInbox := add(t, s, clock, repo, usecase.AddTarget_Inbox, "in inbox")
+
+	testCases := []struct {
+		Name     string
+		Refs     usecase.TaskRefs
+		Expected domain.TaskID
+		Err      error
+	}{
+		{Name: "number on the list", Refs: usecase.TaskRefs{Dir: repo, Refs: []string{"1"}}, Expected: inProject.ID},
+		{Name: "number off the list", Refs: usecase.TaskRefs{Dir: repo, Refs: []string{"2"}}, Err: domain.ErrTaskNotFound},
+		{Name: "number with -i", Refs: usecase.TaskRefs{Dir: repo, Refs: []string{"2"}, Scope: usecase.ListScope_Inbox}, Expected: inInbox.ID},
+		{Name: "number with -e", Refs: usecase.TaskRefs{Dir: repo, Refs: []string{"2"}, Scope: usecase.ListScope_Everywhere}, Expected: inInbox.ID},
+		{Name: "uuid reaches any list", Refs: usecase.TaskRefs{Dir: repo, Refs: []string{string(inInbox.ID)}}, Expected: inInbox.ID},
+		{Name: "-i refuses a project task", Refs: usecase.TaskRefs{Dir: repo, Refs: []string{string(inProject.ID)}, Scope: usecase.ListScope_Inbox}, Err: domain.ErrTaskNotFound},
+		{Name: "two tasks", Refs: usecase.TaskRefs{Dir: repo, Refs: []string{"1", "2"}, Scope: usecase.ListScope_Everywhere}, Err: domain.ErrInvalidInput},
+		{Name: "unknown", Refs: usecase.TaskRefs{Dir: repo, Refs: []string{"99"}}, Err: domain.ErrTaskNotFound},
+	}
+	for i, tc := range testCases {
+		t.Run(fmt.Sprintf("CASE %d: %s", i+1, tc.Name), func(t *testing.T) {
+			shown, err := s.Tasks.Show(ctx, tc.Refs)
+			if tc.Err != nil {
+				assert.ErrorIs(t, err, tc.Err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.Expected, shown.Task.ID)
+			assert.Equal(t, shown.Task.ProjectID, shown.Project.ID, "the project comes with the task")
+		})
+	}
+}
+
+func TestTaskUsecase_Update(t *testing.T) {
+	ctx := context.Background()
+	s := testutil.NewServices(t, testutil.DBPath(t), &testutil.FakeEditor{})
+	clock := testutil.NewClock()
+	repo := testutil.NewRepoWithCommit(t, "proj")
+	ptr := func(s string) *string { return &s }
+
+	newTask := func(t *testing.T) domain.Task {
+		t.Helper()
+		task, err := s.Tasks.Add(ctx, usecase.AddInput{
+			Dir: repo, Text: "title", Description: "body", Target: usecase.AddTarget_Default,
+			Actor: domain.Actor_Human, Now: clock.Now(),
+		})
+		require.NoError(t, err)
+		return task
+	}
+
+	testCases := []struct {
+		Name                string
+		Title, Description  *string
+		ExpectedTitle       string
+		ExpectedDescription string
+	}{
+		{Name: "title only", Title: ptr("  new title "), ExpectedTitle: "new title", ExpectedDescription: "body"},
+		{Name: "description only", Description: ptr("- [x] step\n"), ExpectedTitle: "title", ExpectedDescription: "- [x] step"},
+		{Name: "both", Title: ptr("t"), Description: ptr("d"), ExpectedTitle: "t", ExpectedDescription: "d"},
+		{Name: "empty description clears it", Description: ptr(""), ExpectedTitle: "title", ExpectedDescription: ""},
+	}
+	for i, tc := range testCases {
+		t.Run(fmt.Sprintf("CASE %d: %s", i+1, tc.Name), func(t *testing.T) {
+			task := newTask(t)
+			updated, err := s.Tasks.Update(ctx, usecase.UpdateInput{
+				Task: usecase.TaskRefs{Dir: repo, Refs: []string{string(task.ID)}}, Title: tc.Title, Description: tc.Description,
+			})
+			require.NoError(t, err)
+			stored, err := s.TaskRepo.Get(ctx, task.ID)
+			require.NoError(t, err)
+			assert.Equal(t, updated, stored)
+			assert.Equal(t, tc.ExpectedTitle, stored.Text)
+			assert.Equal(t, tc.ExpectedDescription, stored.Description)
+			assert.Equal(t, task.Actor, stored.Actor, "the creator stays")
+		})
+	}
+
+	t.Run("an agent may update a person's task", func(t *testing.T) {
+		task := newTask(t)
+		_, err := s.Tasks.Update(ctx, usecase.UpdateInput{
+			Task: usecase.TaskRefs{Dir: repo, Refs: []string{string(task.ID)}}, Description: ptr("by agent"),
+		})
+		require.NoError(t, err)
+	})
+
+	inbox := add(t, s, clock, repo, usecase.AddTarget_Inbox, "inbox task")
+	_, err := s.Tasks.ListRenumbered(ctx, usecase.ListInput{Scope: usecase.ListScope_Everywhere})
+	require.NoError(t, err)
+	inbox, err = s.TaskRepo.Get(ctx, inbox.ID)
+	require.NoError(t, err)
+	inboxNumber := strconv.Itoa(int(inbox.ShortID))
+
+	errorCases := []struct {
+		Name     string
+		Input    usecase.UpdateInput
+		Expected error
+	}{
+		{Name: "nothing to update", Input: usecase.UpdateInput{Task: usecase.TaskRefs{Dir: repo, Refs: []string{"1"}}}, Expected: domain.ErrInvalidInput},
+		{Name: "empty title", Input: usecase.UpdateInput{Task: usecase.TaskRefs{Dir: repo, Refs: []string{"1"}}, Title: ptr("  ")}, Expected: domain.ErrInvalidInput},
+		{Name: "title with a newline", Input: usecase.UpdateInput{Task: usecase.TaskRefs{Dir: repo, Refs: []string{"1"}}, Title: ptr("one\ntwo")}, Expected: domain.ErrInvalidInput},
+		{Name: "title with a carriage return", Input: usecase.UpdateInput{Task: usecase.TaskRefs{Dir: repo, Refs: []string{"1"}}, Title: ptr("one\rtwo")}, Expected: domain.ErrInvalidInput},
+		{Name: "number of another list", Input: usecase.UpdateInput{Task: usecase.TaskRefs{Dir: repo, Refs: []string{inboxNumber}}, Title: ptr("x")}, Expected: domain.ErrTaskNotFound},
+		{Name: "unknown task", Input: usecase.UpdateInput{Task: usecase.TaskRefs{Dir: repo, Refs: []string{"999"}}, Title: ptr("x")}, Expected: domain.ErrTaskNotFound},
+	}
+	for i, tc := range errorCases {
+		t.Run(fmt.Sprintf("ERROR CASE %d: %s", i+1, tc.Name), func(t *testing.T) {
+			_, err := s.Tasks.Update(ctx, tc.Input)
+			assert.ErrorIs(t, err, tc.Expected)
+		})
+	}
+
+	t.Run("the same number reaches it with -i", func(t *testing.T) {
+		updated, err := s.Tasks.Update(ctx, usecase.UpdateInput{
+			Task: usecase.TaskRefs{Dir: repo, Refs: []string{inboxNumber}, Scope: usecase.ListScope_Inbox}, Title: ptr("renamed"),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, inbox.ID, updated.ID)
+		assert.Equal(t, "renamed", updated.Text)
+	})
+}
+
+func TestTaskUsecase_Add_TitleIsOneLine(t *testing.T) {
+	ctx := context.Background()
+	s := testutil.NewServices(t, testutil.DBPath(t), &testutil.FakeEditor{})
+	clock := testutil.NewClock()
+
+	testCases := []struct {
+		Name     string
+		Text     string
+		Expected error
+	}{
+		{Name: "one line", Text: "fine"},
+		{Name: "surrounding newlines are trimmed", Text: "\nfine\r\n"},
+		{Name: "newline inside", Text: "one\ntwo", Expected: domain.ErrInvalidInput},
+		{Name: "carriage return inside", Text: "one\rtwo", Expected: domain.ErrInvalidInput},
+		{Name: "empty", Text: " \n ", Expected: domain.ErrInvalidInput},
+	}
+	for i, tc := range testCases {
+		t.Run(fmt.Sprintf("CASE %d: %s", i+1, tc.Name), func(t *testing.T) {
+			task, err := s.Tasks.Add(ctx, usecase.AddInput{
+				Dir: t.TempDir(), Text: tc.Text, Target: usecase.AddTarget_Inbox, Actor: domain.Actor_Human, Now: clock.Now(),
+			})
+			if tc.Expected != nil {
+				assert.ErrorIs(t, err, tc.Expected)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "fine", task.Text)
+		})
+	}
+
+	t.Run("a refused title adds nothing", func(t *testing.T) {
+		before, err := s.TaskRepo.List(ctx, domain.TaskQuery{AllProjects: true, AllBranches: true, IncludeDone: true})
+		require.NoError(t, err)
+		_, err = s.Tasks.Add(ctx, usecase.AddInput{
+			Dir: t.TempDir(), Text: "a\nb", Target: usecase.AddTarget_Inbox, Actor: domain.Actor_Human, Now: clock.Now(),
+		})
+		require.Error(t, err)
+		after, err := s.TaskRepo.List(ctx, domain.TaskQuery{AllProjects: true, AllBranches: true, IncludeDone: true})
+		require.NoError(t, err)
+		assert.Len(t, after, len(before))
+	})
 }

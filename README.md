@@ -10,25 +10,48 @@ make install        # go install .
 
 Needs Go and `git`. The database is pure-Go SQLite (no cgo).
 
+### Shell completion
+
+Tab completes task numbers (shown with their titles) for `show`, `update`, `edit`, `done`, `undo` and `rm`, branches for `branch share/drop`, and project ids for `project relink`. Completion only reads the database, never renumbers, and offers nothing before the database exists.
+
+```sh
+# zsh: put _ndo in a folder on $fpath (compinit must be loaded)
+ndo completion zsh > "${fpath[1]}/_ndo"
+
+# bash (needs the bash-completion package)
+ndo completion bash > ~/.local/share/bash-completion/completions/ndo
+
+# fish
+ndo completion fish > ~/.config/fish/completions/ndo.fish
+```
+
+Run `ndo completion <shell> --help` for other ways to load it.
+
 ## Usage
 
 ```sh
 ndo add write the README          # add to the current project (shared by every branch)
 ndo add -b fix this branch's bug  # add to the current branch only
 ndo add -i buy milk               # add to the personal inbox (the default outside a repository)
+ndo add -m "- [ ] tests" ship v1  # with a description (Markdown: background, acceptance criteria, a checklist)
+ndo show 3                        # the whole task, description included
+ndo update 3 -t "ship v1.0"       # change the title; -m changes the description, -m "" removes it
 ndo                               # = ndo list
 ndo done 3                        # complete; several ids may be given
 ndo undo 3
 ndo rm 3
-ndo edit                          # edit as Markdown in $VISUAL / $EDITOR / vi
+ndo edit                          # edit the list as Markdown in $VISUAL / $EDITOR / vi
+ndo edit 3                        # edit one task's title and description
 ```
 
 | Command | Description |
 |---|---|
-| `ndo add <text...>` | `-b/--branch` adds to the current branch only (an error on a detached HEAD); `-i/--inbox` adds to the inbox. Outside a repository tasks always go to the inbox. |
-| `ndo list` (`ls`) | Pending tasks of the current project that are shared or on the current branch; the inbox outside a repository. `-a` every branch, `-d` include completed, `-i` the inbox, `-e` every project plus the inbox. |
+| `ndo add <text...>` | The text is the task's title, one line. `-m/--description <text>` adds a description. `-b/--branch` adds to the current branch only (an error on a detached HEAD); `-i/--inbox` adds to the inbox. Outside a repository tasks always go to the inbox. |
+| `ndo list` (`ls`) | Pending tasks of the current project that are shared or on the current branch; the inbox outside a repository. `-a` every branch, `-d` include completed, `-i` the inbox, `-e` every project plus the inbox. A task with a description is marked ` ≡` after its title. |
+| `ndo show <id>` | Prints one task: title, id, list (project name or inbox), status, branch, creator, created and completed times, and the whole description. Numbers reach the same tasks as for `done` (`-a`, `-i`, `-e`). |
+| `ndo update <id> [-t/--title <text>] [-m/--description <text>]` | Changes the title or the description of any task, whoever created it; at least one flag is required, and `-m ""` removes the description. Numbers reach the same tasks as for `done` (`-a`, `-i`, `-e`). |
 | `ndo done/undo/remove(rm) <id...>` | If any id does not match, nothing is changed. A number only reaches the tasks `ndo list` with the same flags shows (`-a` every branch, `-e` every project and the inbox), so a number read off one list cannot change a task you cannot see; a UUID prefix reaches any task. `-i/--inbox` refuses anything outside the inbox, by number or UUID. |
-| `ndo edit` | Same scope as `list` (`-a`, `-d`, `-i`). |
+| `ndo edit [id]` | Without an id, the list, with the same scope as `list` (`-a`, `-d`, `-i`). With an id, only that task (see below); numbers reach the same tasks as for `show` (`-a`, `-i`, `-e`), and `-d` is refused. |
 | `ndo projects` | Every project (short id, name, pending count, remote, path) and the inbox's pending count. |
 | `ndo project split` | A fork shares its root commit with upstream; run this in the fork's checkout to make it a new, empty project. |
 | `ndo project relink <project-id-prefix>` | After rewritten history changed the root commit, link an existing project to the current checkout. |
@@ -54,15 +77,38 @@ Global flags: `--json` (for programs) and `--actor human|agent`. `ndo --skill` p
 ## shared
 - [ ] pending <!-- id:… -->
 - [x] completed <!-- id:… -->
+- [ ] ship v1 <!-- id:… -->
+  Background and acceptance criteria.
+
+  - [x] tests pass
+  - [ ] changelog written
 
 ## branch feature-x
 - [ ] only on feature-x <!-- id:… -->
 ```
 
 - Delete a line to delete the task; a new line without an id adds a task; move a line to another section to change its branch; add your own `## branch <name>` section if needed. The inbox has a single `## inbox` section. `<!-- -->` comments and `# ` titles are ignored.
-- Only the fields you changed (text, done, branch) are written back: if an agent completes a task while the editor is open, saving does not make it pending again. Tasks someone else deleted meanwhile are skipped and reported.
+- The lines under a task that are indented (by two spaces) are its description, up to the next line that is not indented; blank lines between them stay part of it. A `- [ ]` there is a checklist item of the description, not a task. Write indented lines under a new task to give it a description, delete them to remove it.
+- Only the fields you changed (text, description, done, branch) are written back: if an agent completes a task while the editor is open, saving does not make it pending again. Tasks someone else deleted meanwhile are skipped and reported.
 - If the file is malformed nothing is changed; your edits stay in the temporary file, whose path the error gives.
 - `$VISUAL` / `$EDITOR` may carry arguments (e.g. `code --wait`); they are split on spaces, quoting is not supported.
+
+### `ndo edit <id>` format
+
+```markdown
+ship v1
+
+Background and acceptance criteria.
+
+- [x] tests pass
+- [ ] changelog written
+
+<!-- help -->
+```
+
+- The first line is the title, one line; the description starts after a blank line. Leave the description empty to remove it. `<!-- -->` comments are ignored.
+- As with the list, only what you changed (the title, the description) is written back, so an agent ticking the checklist with `ndo update` while the editor is open keeps its change unless you edited the description too. Saving the document unchanged writes nothing.
+- An empty title or a title of two lines changes nothing; your edits stay in the temporary file, whose path the error gives.
 
 ## How projects are identified
 
@@ -99,6 +145,7 @@ Fields are only ever added, never renamed or removed. Times are RFC 3339 in UTC.
       "projectId": "…uuid…, or null for the inbox",
       "branch": "feature-x, or null when shared",
       "text": "…",
+      "description": "Markdown, or null when there is none",
       "actor": "human | agent",
       "createdAt": "2026-12-17T09:00:00Z",
       "doneAt": null
@@ -122,7 +169,7 @@ Fields are only ever added, never renamed or removed. Times are RFC 3339 in UTC.
 | Command | Output |
 |---|---|
 | `list` | `{tasks, projects, staleBranches, scope, currentProject, currentBranch}` |
-| `add` | `{task}` |
+| `add` / `show` / `update` / `edit <id>` | `{task}` (for `edit <id>` without changes, the task as it was) |
 | `done` / `undo` / `remove` / `branch share` / `branch drop` | `{tasks}` (the tasks affected) |
 | `edit` | `{added, updated, removed, skipped}` |
 | `projects` | `{projects: [... + pendingCount], inboxPendingCount}` |

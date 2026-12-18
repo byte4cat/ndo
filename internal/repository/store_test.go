@@ -2,11 +2,18 @@ package repository_test
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/golang-migrate/migrate/v4"
+	sqlitemigrate "github.com/golang-migrate/migrate/v4/database/sqlite"
+	"github.com/golang-migrate/migrate/v4/source/iofs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -166,5 +173,137 @@ func TestBackupper_Backup(t *testing.T) {
 	t.Run("existing target is refused", func(t *testing.T) {
 		err := repository.NewBackupper(store).Backup(ctx, target)
 		assert.ErrorIs(t, err, domain.ErrAlreadyExists)
+	})
+}
+
+// Migration versions, from the file names in migrations/.
+const (
+	migrationInitSchema     = 20261217150726
+	migrationAddDescription = 20261218040117
+)
+
+// migrateTo brings the database at path to version, up or down, with the
+// migration files on disk.
+func migrateTo(t *testing.T, path string, version uint) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	db, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	driver, err := sqlitemigrate.WithInstance(db, &sqlitemigrate.Config{})
+	require.NoError(t, err)
+	source, err := iofs.New(os.DirFS("migrations"), ".")
+	require.NoError(t, err)
+	m, err := migrate.NewWithInstance("iofs", source, "sqlite", driver)
+	require.NoError(t, err)
+	if err := m.Migrate(version); err != nil && !errors.Is(err, migrate.ErrNoChange) {
+		require.NoError(t, err)
+	}
+	sourceErr, dbErr := m.Close()
+	require.NoError(t, sourceErr)
+	require.NoError(t, dbErr)
+}
+
+func TestStore_Migrations_KeepTasks(t *testing.T) {
+	ctx := context.Background()
+	path := testutil.DBPath(t)
+	migrateTo(t, path, migrationInitSchema)
+
+	// A database written by the version before descriptions existed.
+	db, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `INSERT INTO projects (id, root_commit, remote_url, path, created_at)
+		VALUES ('p1', 'abc', '', '/src/proj', '2026-12-17T09:00:00.000000000Z')`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `INSERT INTO tasks (id, short_id, project_id, branch, text, actor, created_at, done_at)
+		VALUES ('11111111-0000-4000-8000-000000000000', 1, 'p1', 'main', 'old task', 'agent',
+		        '2026-12-17T09:00:01.000000000Z', NULL)`)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	store, err := repository.Open(ctx, path)
+	require.NoError(t, err)
+	repo := repository.NewTaskRepository(store)
+	task, err := repo.Get(ctx, "11111111-0000-4000-8000-000000000000")
+	require.NoError(t, err)
+	assert.Equal(t, domain.Task{
+		ID: "11111111-0000-4000-8000-000000000000", ShortID: 1, ProjectID: "p1", Branch: "main",
+		Text: "old task", Actor: domain.Actor_Agent,
+		CreatedAt: testutil.NewClock().Now().Add(time.Second).UTC(),
+	}, task, "the task survives the upgrade, with no description")
+
+	task.Description = "- [ ] step"
+	require.NoError(t, repo.Update(ctx, task))
+	require.NoError(t, store.Close())
+
+	t.Run("down keeps the task without its description", func(t *testing.T) {
+		migrateTo(t, path, migrationInitSchema)
+		db, err := sql.Open("sqlite", path)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		var text string
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT text FROM tasks WHERE short_id = 1").Scan(&text))
+		assert.Equal(t, "old task", text)
+	})
+
+	t.Run("up again", func(t *testing.T) {
+		migrateTo(t, path, migrationAddDescription)
+		store := testutil.OpenStore(t, path)
+		got, err := repository.NewTaskRepository(store).Get(ctx, task.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "old task", got.Text)
+		assert.Empty(t, got.Description)
+	})
+}
+
+func TestTaskRepository_Description(t *testing.T) {
+	ctx := context.Background()
+	path := testutil.DBPath(t)
+	store := testutil.OpenStore(t, path)
+	repo := repository.NewTaskRepository(store)
+
+	task := newTask(t, testutil.NewClock(), 1, "with body")
+	task.Description = "why\n\n- [ ] one\n  - [x] nested"
+	require.NoError(t, repo.Create(ctx, task))
+	got, err := repo.Get(ctx, task.ID)
+	require.NoError(t, err)
+	assert.Equal(t, task.Description, got.Description)
+
+	t.Run("an empty description is stored as NULL", func(t *testing.T) {
+		got.Description = ""
+		require.NoError(t, repo.Update(ctx, got))
+		db, err := sql.Open("sqlite", path)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		var stored sql.NullString
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT description FROM tasks WHERE id = ?", string(task.ID)).Scan(&stored))
+		assert.False(t, stored.Valid)
+	})
+}
+
+func TestStore_OpenReadOnly(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a missing database is not created", func(t *testing.T) {
+		path := testutil.DBPath(t)
+		_, err := repository.OpenReadOnly(ctx, path)
+		assert.ErrorIs(t, err, domain.ErrNotFound)
+		_, err = os.Stat(filepath.Dir(path))
+		assert.ErrorIs(t, err, os.ErrNotExist)
+	})
+
+	t.Run("reads an existing database and refuses writes", func(t *testing.T) {
+		path := testutil.DBPath(t)
+		writable := testutil.OpenStore(t, path)
+		task := newTask(t, testutil.NewClock(), 1, "existing")
+		require.NoError(t, repository.NewTaskRepository(writable).Create(ctx, task))
+
+		store, err := repository.OpenReadOnly(ctx, path)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		repo := repository.NewTaskRepository(store)
+		got, err := repo.Get(ctx, task.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "existing", got.Text)
+		assert.Error(t, repo.Create(ctx, newTask(t, testutil.NewClock(), 2, "refused")))
 	})
 }

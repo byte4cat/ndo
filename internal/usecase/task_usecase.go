@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -38,11 +39,40 @@ const (
 
 // AddInput describes a task to add.
 type AddInput struct {
-	Dir    string
-	Text   string
-	Target AddTarget
-	Actor  domain.Actor
-	Now    time.Time
+	Dir         string
+	Text        string
+	Description string // optional
+	Target      AddTarget
+	Actor       domain.Actor
+	Now         time.Time
+}
+
+// CandidateStatus is which tasks a command offers for completion.
+type CandidateStatus int
+
+const (
+	// CandidateStatus_Any offers pending and completed tasks (show, update, remove).
+	CandidateStatus_Any CandidateStatus = iota
+	// CandidateStatus_Pending offers pending tasks (done).
+	CandidateStatus_Pending
+	// CandidateStatus_Done offers completed tasks that still have their number (undo).
+	CandidateStatus_Done
+)
+
+// CandidatesInput asks which task numbers to offer when completing a command.
+type CandidatesInput struct {
+	// Tasks is the reach of the command; Refs are the references already
+	// typed, which are not offered again.
+	Tasks  TaskRefs
+	Status CandidateStatus
+}
+
+// UpdateInput changes the title or description of one task. A nil field is
+// left as it is; an empty Description removes it.
+type UpdateInput struct {
+	Task        TaskRefs // exactly one reference
+	Title       *string
+	Description *string
 }
 
 // ListInput describes a listing.
@@ -116,19 +146,20 @@ func NewTaskUsecase(
 
 // Add creates a pending task and gives it the next task number.
 func (u *TaskUsecase) Add(ctx context.Context, in AddInput) (domain.Task, error) {
-	text := strings.TrimSpace(in.Text)
-	if text == "" {
-		return domain.Task{}, fmt.Errorf("%w: the task text is empty", domain.ErrInvalidInput)
+	text, err := normalizeTitle(in.Text)
+	if err != nil {
+		return domain.Task{}, err
 	}
 	id, err := domain.NewTaskID()
 	if err != nil {
 		return domain.Task{}, err
 	}
 	task := domain.Task{
-		ID:        id,
-		Text:      text,
-		Actor:     in.Actor,
-		CreatedAt: in.Now,
+		ID:          id,
+		Text:        text,
+		Description: domain.NormalizeDescription(in.Description),
+		Actor:       in.Actor,
+		CreatedAt:   in.Now,
 	}
 
 	var checkout domain.Checkout
@@ -382,9 +413,168 @@ func reopen(ctx context.Context, tasks domain.TaskRepository, t domain.Task) (do
 	return t, nil
 }
 
+// ShowResult is one task and the list it is on.
+type ShowResult struct {
+	Task domain.Task
+	// Project is the task's project; empty ID for an inbox task.
+	Project domain.Project
+}
+
+// Candidates returns the numbered tasks a command could name by number, in
+// list order, for shell completion. It only reads: it neither renumbers nor
+// creates a project.
+func (u *TaskUsecase) Candidates(ctx context.Context, in CandidatesInput) ([]domain.Task, error) {
+	r, err := u.locator.reach(ctx, in.Tasks)
+	if err != nil {
+		return nil, err
+	}
+	query, ok, err := r.query()
+	if err != nil || !ok {
+		return nil, err
+	}
+	tasks, err := u.tasks.List(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	var candidates []domain.Task
+	for _, t := range tasks {
+		offered, err := in.Status.offers(t)
+		if err != nil {
+			return nil, err
+		}
+		if offered && !typedAlready(t, in.Tasks.Refs) {
+			candidates = append(candidates, t)
+		}
+	}
+	return candidates, nil
+}
+
+func (s CandidateStatus) offers(t domain.Task) (bool, error) {
+	if t.ShortID == 0 {
+		return false, nil
+	}
+	switch s {
+	case CandidateStatus_Any:
+		return true, nil
+	case CandidateStatus_Pending:
+		return !t.IsDone(), nil
+	case CandidateStatus_Done:
+		return t.IsDone(), nil
+	default:
+		return false, fmt.Errorf("%w: unknown candidate status %d", domain.ErrInvalidInput, s)
+	}
+}
+
+// typedAlready reports whether one of refs names t, by number or id prefix.
+func typedAlready(t domain.Task, refs []string) bool {
+	number := strconv.Itoa(int(t.ShortID))
+	for _, ref := range refs {
+		ref = strings.TrimSpace(ref)
+		if ref == number {
+			return true
+		}
+		if prefix, err := domain.NormalizeIDPrefix(ref); err == nil && strings.HasPrefix(string(t.ID), prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// Show returns the task in names, which must name exactly one, and its project.
+func (u *TaskUsecase) Show(ctx context.Context, in TaskRefs) (ShowResult, error) {
+	task, err := resolveOne(ctx, u.locator, u.tasks, in)
+	if err != nil {
+		return ShowResult{}, err
+	}
+	result := ShowResult{Task: task}
+	if result.Task.ProjectID == domain.ProjectID_Inbox {
+		return result, nil
+	}
+	if result.Project, err = u.locator.projects.Get(ctx, result.Task.ProjectID); err != nil {
+		return ShowResult{}, fmt.Errorf("load project of task %s: %w", result.Task.ID, err)
+	}
+	return result, nil
+}
+
+// Update changes the title or the description of one task, whoever created it.
+func (u *TaskUsecase) Update(ctx context.Context, in UpdateInput) (domain.Task, error) {
+	if in.Title == nil && in.Description == nil {
+		return domain.Task{}, fmt.Errorf("%w: nothing to update; give a new title or description", domain.ErrInvalidInput)
+	}
+	if err := requireOneRef(in.Task); err != nil {
+		return domain.Task{}, err
+	}
+	var title string
+	if in.Title != nil {
+		var err error
+		if title, err = normalizeTitle(*in.Title); err != nil {
+			return domain.Task{}, err
+		}
+	}
+	updated, err := u.updateEach(ctx, in.Task, func(_ context.Context, t domain.Task) (domain.Task, error) {
+		if in.Title != nil {
+			t.Text = title
+		}
+		if in.Description != nil {
+			t.Description = domain.NormalizeDescription(*in.Description)
+		}
+		return t, nil
+	})
+	if err != nil {
+		return domain.Task{}, err
+	}
+	return updated[0], nil
+}
+
+// BranchCount is a branch of the current project and its pending tasks.
+type BranchCount struct {
+	Branch  domain.Branch
+	Pending int
+}
+
+// PendingBranches returns the branches of the project of the checkout in dir
+// that have pending branch-only tasks, by name, for shell completion. It only
+// reads; outside a repository or without a project it returns none.
+func (u *TaskUsecase) PendingBranches(ctx context.Context, dir string) ([]BranchCount, error) {
+	checkout, inRepo, err := u.locator.inspect(ctx, dir)
+	if err != nil || !inRepo {
+		return nil, err
+	}
+	project, err := u.locator.find(ctx, checkout)
+	if errors.Is(err, domain.ErrNotFound) || errors.Is(err, domain.ErrNoCommits) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	tasks, err := u.tasks.List(ctx, domain.TaskQuery{ProjectID: project.ID, AllBranches: true})
+	if err != nil {
+		return nil, err
+	}
+	counts := map[domain.Branch]int{}
+	for _, t := range tasks {
+		if !t.Branch.IsShared() {
+			counts[t.Branch]++
+		}
+	}
+	var branches []BranchCount
+	for b, n := range counts {
+		branches = append(branches, BranchCount{Branch: b, Pending: n})
+	}
+	slices.SortFunc(branches, func(x, y BranchCount) int { return strings.Compare(string(x.Branch), string(y.Branch)) })
+	return branches, nil
+}
+
+func requireOneRef(in TaskRefs) error {
+	if len(in.Refs) != 1 {
+		return fmt.Errorf("%w: give exactly one task, not %d", domain.ErrInvalidInput, len(in.Refs))
+	}
+	return nil
+}
+
 // Remove deletes the referenced tasks.
 func (u *TaskUsecase) Remove(ctx context.Context, in TaskRefs) ([]domain.Task, error) {
-	r, err := u.reachOf(ctx, in)
+	r, err := u.locator.reach(ctx, in)
 	if err != nil {
 		return nil, err
 	}
@@ -410,7 +600,7 @@ func (u *TaskUsecase) updateEach(
 	in TaskRefs,
 	change func(context.Context, domain.Task) (domain.Task, error),
 ) ([]domain.Task, error) {
-	r, err := u.reachOf(ctx, in)
+	r, err := u.locator.reach(ctx, in)
 	if err != nil {
 		return nil, err
 	}
@@ -435,35 +625,6 @@ func (u *TaskUsecase) updateEach(
 		return nil
 	})
 	return updated, err
-}
-
-// reachOf works out which tasks the references of in may name, as `ndo list`
-// with the same flags would show them.
-func (u *TaskUsecase) reachOf(ctx context.Context, in TaskRefs) (reach, error) {
-	switch in.Scope {
-	case ListScope_Everywhere:
-		return reach{kind: reachKind_Everywhere}, nil
-	case ListScope_Inbox:
-		return reach{kind: reachKind_InboxOnly}, nil
-	case ListScope_Current:
-		checkout, inRepo, err := u.locator.inspect(ctx, in.Dir)
-		if err != nil {
-			return reach{}, err
-		}
-		if !inRepo {
-			return reach{kind: reachKind_InboxList}, nil
-		}
-		project, err := u.locator.find(ctx, checkout)
-		if errors.Is(err, domain.ErrNotFound) || errors.Is(err, domain.ErrNoCommits) {
-			return reach{kind: reachKind_Untracked}, nil
-		}
-		if err != nil {
-			return reach{}, err
-		}
-		return reach{kind: reachKind_Project, projectID: project.ID, branch: checkout.Branch, allBranches: in.AllBranches}, nil
-	default:
-		return reach{}, fmt.Errorf("%w: unknown list scope %d", domain.ErrInvalidInput, in.Scope)
-	}
 }
 
 // ShareBranch makes the current project's tasks on branch visible on every branch.

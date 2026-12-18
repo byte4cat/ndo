@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
@@ -33,8 +34,8 @@ func main() {
 
 // open opens the database and wires the use cases to it, git and the
 // person's editor.
-func open(ctx context.Context, cfg config.Config) (cmd.Services, error) {
-	store, err := repository.Open(ctx, cfg.DBPath)
+func open(ctx context.Context, cfg config.Config, mode cmd.OpenMode) (cmd.Services, error) {
+	store, err := openStore(ctx, cfg.DBPath, mode)
 	if err != nil {
 		return cmd.Services{}, err
 	}
@@ -50,4 +51,15 @@ func open(ctx context.Context, cfg config.Config) (cmd.Services, error) {
 		Backup:   usecase.NewBackupUsecase(repository.NewBackupper(store)),
 		Close:    store.Close,
 	}, nil
+}
+
+func openStore(ctx context.Context, path string, mode cmd.OpenMode) (*repository.Store, error) {
+	switch mode {
+	case cmd.OpenMode_ReadWrite:
+		return repository.Open(ctx, path)
+	case cmd.OpenMode_ReadOnly:
+		return repository.OpenReadOnly(ctx, path)
+	default:
+		return nil, fmt.Errorf("unknown open mode %d", mode)
+	}
 }

@@ -1,7 +1,12 @@
 package cmd
 
 import (
+	"context"
+	"strings"
+
 	"github.com/spf13/cobra"
+
+	"github.com/byte4cat/ndo/internal/usecase"
 )
 
 func newProjectsCmd(a *app) *cobra.Command {
@@ -36,7 +41,8 @@ func newProjectCmd(a *app) *cobra.Command {
 			Short: "Link this checkout to an existing project after its history was rewritten",
 			Long: "Links this checkout to the project whose id starts with <project-id> (see `ndo projects`).\n" +
 				"If this checkout already has its own project, its tasks are moved over and it is deleted.",
-			Args: cobra.ExactArgs(1),
+			Args:              cobra.ExactArgs(1),
+			ValidArgsFunction: a.completeProjects,
 			RunE: func(cmd *cobra.Command, args []string) error {
 				ctx := cmd.Context()
 				s, err := a.open(ctx)
@@ -100,4 +106,34 @@ func newProjectCmd(a *app) *cobra.Command {
 		},
 	)
 	return cmd
+}
+
+// completeProjects completes the project of `ndo project relink`, offering
+// "<id>\t<name>  <path>" for every project.
+func (a *app) completeProjects(cmd *cobra.Command, args []string, toComplete string) ([]cobra.Completion, cobra.ShellCompDirective) {
+	if len(args) > 0 {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	list, err := a.projectCandidates(cmd.Context())
+	if err != nil {
+		// Completion must not print into the person's command line; on any
+		// error (no database yet, a bad setting) it offers nothing.
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	var completions []cobra.Completion
+	for _, p := range list.Projects {
+		id := string(p.Project.ID)
+		if strings.HasPrefix(id, strings.ToLower(toComplete)) {
+			completions = append(completions, cobra.CompletionWithDesc(id, p.Project.Name()+"  "+p.Project.Path))
+		}
+	}
+	return completions, cobra.ShellCompDirectiveNoFileComp
+}
+
+func (a *app) projectCandidates(ctx context.Context) (usecase.ProjectList, error) {
+	s, err := a.openReadOnly(ctx)
+	if err != nil {
+		return usecase.ProjectList{}, err
+	}
+	return s.Projects.List(ctx)
 }

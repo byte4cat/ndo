@@ -16,13 +16,15 @@ import (
 // fields may be added, never renamed or removed.
 
 type taskView struct {
-	ID        string     `json:"id"`
-	ProjectID *string    `json:"projectId"` // null for the inbox
-	Branch    *string    `json:"branch"`    // null when shared by every branch
-	Text      string     `json:"text"`
-	Actor     string     `json:"actor"`
-	CreatedAt time.Time  `json:"createdAt"`
-	DoneAt    *time.Time `json:"doneAt"` // null while pending
+	ID        string  `json:"id"`
+	ProjectID *string `json:"projectId"` // null for the inbox
+	Branch    *string `json:"branch"`    // null when shared by every branch
+	Text      string  `json:"text"`
+	// Description is the task's Markdown body; null when it has none.
+	Description *string    `json:"description"`
+	Actor       string     `json:"actor"`
+	CreatedAt   time.Time  `json:"createdAt"`
+	DoneAt      *time.Time `json:"doneAt"` // null while pending
 }
 
 type projectView struct {
@@ -94,12 +96,13 @@ func optional(s string) *string {
 
 func newTaskView(t domain.Task) taskView {
 	v := taskView{
-		ID:        string(t.ID),
-		ProjectID: optional(string(t.ProjectID)),
-		Branch:    optional(string(t.Branch)),
-		Text:      t.Text,
-		Actor:     string(t.Actor),
-		CreatedAt: t.CreatedAt.UTC(),
+		ID:          string(t.ID),
+		ProjectID:   optional(string(t.ProjectID)),
+		Branch:      optional(string(t.Branch)),
+		Text:        t.Text,
+		Description: optional(t.Description),
+		Actor:       string(t.Actor),
+		CreatedAt:   t.CreatedAt.UTC(),
 	}
 	if t.IsDone() {
 		doneAt := t.DoneAt.UTC()
@@ -180,7 +183,7 @@ func (a *app) printTask(t domain.Task, verb string) error {
 	if a.flags.json {
 		return a.printJSON(singleTaskView{Task: newTaskView(t)})
 	}
-	a.printf("%s %s: %s%s\n", verb, taskLabel(t), t.Text, taskTags(t))
+	a.printf("%s %s: %s%s\n", verb, taskLabel(t), taskTitle(t), taskTags(t))
 	return nil
 }
 
@@ -189,9 +192,21 @@ func (a *app) printTasks(tasks []domain.Task, verb string) error {
 		return a.printJSON(tasksView{Tasks: newTaskViews(tasks)})
 	}
 	for _, t := range tasks {
-		a.printf("%s %s: %s\n", verb, taskLabel(t), t.Text)
+		a.printf("%s %s: %s\n", verb, taskLabel(t), taskTitle(t))
 	}
 	return nil
+}
+
+// descriptionMark follows the title of a task that has a description.
+const descriptionMark = " ≡"
+
+// taskTitle is the title of a task, marked when it has a description that
+// `ndo show` would print.
+func taskTitle(t domain.Task) string {
+	if t.HasDescription() {
+		return t.Text + descriptionMark
+	}
+	return t.Text
 }
 
 // taskTags marks the branch of a branch-only task and tasks an agent created.
@@ -231,12 +246,56 @@ func (a *app) printListText(result usecase.ListResult) {
 			case t.ShortID != 0:
 				mark = strconv.Itoa(int(t.ShortID))
 			}
-			a.printf("  %*s  %s%s\n", width, mark, t.Text, taskTags(t))
+			a.printf("  %*s  %s%s\n", width, mark, taskTitle(t), taskTags(t))
 		}
 	}
 	if len(result.Groups) == 0 {
 		a.printf("no tasks\n")
 	}
+}
+
+// showTimeLayout is how `ndo show` prints times, in the local time zone.
+const showTimeLayout = "2006-01-02 15:04:05 MST"
+
+func (a *app) printTaskDetail(shown usecase.ShowResult) error {
+	t := shown.Task
+	if a.flags.json {
+		return a.printJSON(singleTaskView{Task: newTaskView(t)})
+	}
+	label := taskLabel(t)
+	if t.IsDone() {
+		label = "✓"
+	}
+	status := "pending"
+	if t.IsDone() {
+		status = "done"
+	}
+	branch := "shared"
+	if !t.Branch.IsShared() {
+		branch = string(t.Branch)
+	}
+	w := tabwriter.NewWriter(a.deps.Stdout, 0, 0, 1, ' ', 0)
+	fmt.Fprintf(w, "%s  %s\n", label, t.Text)
+	fmt.Fprintf(w, "id:\t%s\n", t.ID)
+	list := "inbox"
+	if t.ProjectID != domain.ProjectID_Inbox {
+		list = shown.Project.Name()
+	}
+	fmt.Fprintf(w, "list:\t%s\n", list)
+	fmt.Fprintf(w, "status:\t%s\n", status)
+	fmt.Fprintf(w, "branch:\t%s\n", branch)
+	fmt.Fprintf(w, "actor:\t%s\n", t.Actor)
+	fmt.Fprintf(w, "created:\t%s\n", t.CreatedAt.Local().Format(showTimeLayout))
+	if t.IsDone() {
+		fmt.Fprintf(w, "done:\t%s\n", t.DoneAt.Local().Format(showTimeLayout))
+	}
+	if err := w.Flush(); err != nil {
+		return fmt.Errorf("write task %s: %w", t.ID, err)
+	}
+	if t.HasDescription() {
+		a.printf("\n%s\n", t.Description)
+	}
+	return nil
 }
 
 func groupTitle(g usecase.TaskGroup) string {

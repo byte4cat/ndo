@@ -23,10 +23,23 @@ type Deps struct {
 	Getenv func(string) string
 	Getwd  func() (string, error)
 	Now    func() time.Time
-	// Open opens the database named by cfg and wires the use cases. Commands
-	// call it only when they need it, so --help creates no files.
-	Open func(ctx context.Context, cfg config.Config) (Services, error)
+	// Open opens the database named by cfg as mode says and wires the use
+	// cases. Commands call it only when they need it, so --help creates no
+	// files.
+	Open func(ctx context.Context, cfg config.Config, mode OpenMode) (Services, error)
 }
+
+// OpenMode is how a command uses the database.
+type OpenMode int
+
+const (
+	// OpenMode_ReadWrite creates the database when missing and brings its
+	// schema up to date.
+	OpenMode_ReadWrite OpenMode = iota
+	// OpenMode_ReadOnly opens an existing database without changing anything
+	// (shell completion); a missing database is domain.ErrNotFound.
+	OpenMode_ReadOnly
+)
 
 // Services are the use cases the commands call.
 type Services struct {
@@ -75,23 +88,37 @@ type app struct {
 // opened with.
 type openServices struct {
 	Services
-	cfg config.Config
+	cfg  config.Config
+	mode OpenMode
 }
 
-// open loads the settings and opens the services.
+// open loads the settings and opens the services to read and write.
 func (a *app) open(ctx context.Context) (*openServices, error) {
+	return a.openAs(ctx, OpenMode_ReadWrite)
+}
+
+// openReadOnly loads the settings and opens the existing database without
+// changing it.
+func (a *app) openReadOnly(ctx context.Context) (*openServices, error) {
+	return a.openAs(ctx, OpenMode_ReadOnly)
+}
+
+func (a *app) openAs(ctx context.Context, mode OpenMode) (*openServices, error) {
 	if a.services != nil {
+		if a.services.mode != mode {
+			return nil, fmt.Errorf("the database is already open in mode %d, not %d", a.services.mode, mode)
+		}
 		return a.services, nil
 	}
 	cfg, err := config.Load(config.Flags{Actor: a.flags.actor}, a.deps.Getenv)
 	if err != nil {
 		return nil, err
 	}
-	s, err := a.deps.Open(ctx, cfg)
+	s, err := a.deps.Open(ctx, cfg, mode)
 	if err != nil {
 		return nil, err
 	}
-	a.services = &openServices{Services: s, cfg: cfg}
+	a.services = &openServices{Services: s, cfg: cfg, mode: mode}
 	return a.services, nil
 }
 
@@ -141,6 +168,8 @@ func newRootCmd(a *app) *cobra.Command {
 	root.AddCommand(
 		newAddCmd(a),
 		newListCmd(a),
+		newShowCmd(a),
+		newUpdateCmd(a),
 		newDoneCmd(a),
 		newUndoCmd(a),
 		newRemoveCmd(a),
