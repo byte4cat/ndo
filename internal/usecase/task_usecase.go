@@ -51,10 +51,14 @@ type AddInput struct {
 type CandidateStatus int
 
 const (
-	// CandidateStatus_Any offers pending and completed tasks (show, update, remove).
+	// CandidateStatus_Any offers every task (show, update, edit, remove).
 	CandidateStatus_Any CandidateStatus = iota
-	// CandidateStatus_Pending offers pending tasks (done).
+	// CandidateStatus_Open offers pending and in-progress tasks (done).
+	CandidateStatus_Open
+	// CandidateStatus_Pending offers tasks nobody started (start).
 	CandidateStatus_Pending
+	// CandidateStatus_InProgress offers started tasks (stop).
+	CandidateStatus_InProgress
 	// CandidateStatus_Done offers completed tasks that still have their number (undo).
 	CandidateStatus_Done
 )
@@ -382,27 +386,109 @@ func (u *TaskUsecase) staleBranches(ctx context.Context, checkout domain.Checkou
 // Done completes the referenced tasks. They keep their numbers until the
 // next listing, so they can still be undone by number.
 func (u *TaskUsecase) Done(ctx context.Context, in TaskRefs, now time.Time) ([]domain.Task, error) {
-	return u.updateEach(ctx, in, func(ctx context.Context, t domain.Task) (domain.Task, error) {
-		if !t.IsDone() {
-			t.DoneAt = now
-		}
-		return t, nil
+	return u.updateEach(ctx, in, func(_ context.Context, t domain.Task) (domain.Task, error) {
+		return complete(t, now), nil
 	})
 }
 
-// Undo makes the referenced tasks pending again.
+// Undo makes the referenced completed tasks pending again, not started.
 func (u *TaskUsecase) Undo(ctx context.Context, in TaskRefs) ([]domain.Task, error) {
 	return u.updateEach(ctx, in, func(ctx context.Context, t domain.Task) (domain.Task, error) {
 		return reopen(ctx, u.tasks, t)
 	})
 }
 
-// reopen makes a task pending, giving it a number if it lost its own.
+// Start marks the referenced tasks in progress, started by actor. Any number
+// of tasks may be in progress at once.
+func (u *TaskUsecase) Start(ctx context.Context, in TaskRefs, actor domain.Actor, now time.Time) ([]domain.Task, error) {
+	return u.updateEach(ctx, in, func(_ context.Context, t domain.Task) (domain.Task, error) {
+		return start(t, actor, now)
+	})
+}
+
+// Stop makes the referenced in-progress tasks pending again.
+func (u *TaskUsecase) Stop(ctx context.Context, in TaskRefs) ([]domain.Task, error) {
+	return u.updateEach(ctx, in, func(_ context.Context, t domain.Task) (domain.Task, error) {
+		return stop(t)
+	})
+}
+
+// complete marks a pending or in-progress task done; who started it stays
+// recorded. A done task is unchanged.
+func complete(t domain.Task, now time.Time) domain.Task {
+	if !t.IsDone() {
+		t.DoneAt = now
+	}
+	return t
+}
+
+// start marks a pending task in progress; one already in progress is
+// unchanged, and a done task is an error.
+func start(t domain.Task, actor domain.Actor, now time.Time) (domain.Task, error) {
+	switch t.Status() {
+	case domain.TaskStatus_Pending:
+		t.StartedAt, t.StartedBy = now, actor
+		return t, nil
+	case domain.TaskStatus_InProgress:
+		return t, nil
+	case domain.TaskStatus_Done:
+		return domain.Task{}, doneError(t)
+	default:
+		return domain.Task{}, fmt.Errorf("task %s: unknown status %q", t.ID, t.Status())
+	}
+}
+
+// stop makes an in-progress task pending; a pending one is unchanged, and a
+// done task is an error.
+func stop(t domain.Task) (domain.Task, error) {
+	switch t.Status() {
+	case domain.TaskStatus_Pending:
+		return t, nil
+	case domain.TaskStatus_InProgress:
+		t.StartedAt, t.StartedBy = time.Time{}, ""
+		return t, nil
+	case domain.TaskStatus_Done:
+		return domain.Task{}, doneError(t)
+	default:
+		return domain.Task{}, fmt.Errorf("task %s: unknown status %q", t.ID, t.Status())
+	}
+}
+
+func doneError(t domain.Task) error {
+	return fmt.Errorf("%w: task %s is done; undo it first", domain.ErrConflict, t.Label())
+}
+
+// moveTo brings a task to status the way the matching commands would:
+// done, start, stop, or undo first when it is done. A done task can be moved
+// straight to in progress (undo, then start), as in `ndo edit`.
+func moveTo(ctx context.Context, tasks domain.TaskRepository, t domain.Task, status domain.TaskStatus, actor domain.Actor, now time.Time) (domain.Task, error) {
+	switch status {
+	case domain.TaskStatus_Done:
+		return complete(t, now), nil
+	case domain.TaskStatus_InProgress:
+		t, err := reopen(ctx, tasks, t)
+		if err != nil {
+			return domain.Task{}, err
+		}
+		return start(t, actor, now)
+	case domain.TaskStatus_Pending:
+		if t.IsDone() {
+			return reopen(ctx, tasks, t)
+		}
+		return stop(t)
+	default:
+		return domain.Task{}, fmt.Errorf("task %s: unknown status %q", t.ID, status)
+	}
+}
+
+// reopen makes a done task pending, not started, giving it a number if it
+// lost its own. A task that is not done is unchanged.
 func reopen(ctx context.Context, tasks domain.TaskRepository, t domain.Task) (domain.Task, error) {
 	if !t.IsDone() {
 		return t, nil
 	}
 	t.DoneAt = time.Time{}
+	t.StartedAt, t.StartedBy = time.Time{}, ""
 	if t.ShortID == 0 {
 		shortID, err := nextShortID(ctx, tasks)
 		if err != nil {
@@ -456,8 +542,12 @@ func (s CandidateStatus) offers(t domain.Task) (bool, error) {
 	switch s {
 	case CandidateStatus_Any:
 		return true, nil
-	case CandidateStatus_Pending:
+	case CandidateStatus_Open:
 		return !t.IsDone(), nil
+	case CandidateStatus_Pending:
+		return t.Status() == domain.TaskStatus_Pending, nil
+	case CandidateStatus_InProgress:
+		return t.Status() == domain.TaskStatus_InProgress, nil
 	case CandidateStatus_Done:
 		return t.IsDone(), nil
 	default:
@@ -610,10 +700,14 @@ func (u *TaskUsecase) updateEach(
 		if err != nil {
 			return err
 		}
+		// Every task is tried, so all refused ones are reported together;
+		// one refusal rolls back the whole transaction.
+		var errs []error
 		for _, t := range found {
 			changed, err := change(ctx, t)
 			if err != nil {
-				return err
+				errs = append(errs, err)
+				continue
 			}
 			if changed != t {
 				if err := u.tasks.Update(ctx, changed); err != nil {
@@ -622,9 +716,12 @@ func (u *TaskUsecase) updateEach(
 			}
 			updated = append(updated, changed)
 		}
-		return nil
+		return errors.Join(errs...)
 	})
-	return updated, err
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
 }
 
 // ShareBranch makes the current project's tasks on branch visible on every branch.

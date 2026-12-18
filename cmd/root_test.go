@@ -320,9 +320,12 @@ func TestRun_JSON(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal([]byte(r.stdout), &added))
 	assert.ElementsMatch(t,
-		[]string{"id", "projectId", "branch", "text", "description", "actor", "createdAt", "doneAt"},
+		[]string{"id", "projectId", "branch", "text", "description", "actor", "createdAt", "doneAt", "startedAt", "startedBy", "status"},
 		keys(added.Task), "the JSON task fields are a contract")
 	assert.Nil(t, added.Task["description"], "no description is null")
+	assert.Nil(t, added.Task["startedAt"])
+	assert.Nil(t, added.Task["startedBy"])
+	assert.Equal(t, "pending", added.Task["status"])
 	assert.Equal(t, "main", added.Task["branch"])
 	assert.Equal(t, "human", added.Task["actor"])
 	assert.Nil(t, added.Task["doneAt"])
@@ -970,4 +973,120 @@ func TestRun_CompleteOthersWithoutDatabase(t *testing.T) {
 	assert.Empty(t, h.complete(t, "edit", ""))
 	_, err := os.Stat(filepath.Dir(h.env["NDO_DB"]))
 	assert.ErrorIs(t, err, os.ErrNotExist, "completion creates no database or folder")
+}
+
+func TestRun_StartStop(t *testing.T) {
+	h := newHarness(t)
+	h.dir = testutil.NewRepoWithCommit(t, "proj")
+	for _, text := range []string{"first", "second", "third", "fourth"} {
+		require.Equal(t, 0, h.run("add", text).code)
+	}
+	require.Equal(t, 0, h.run("add", "-i", "inbox task").code) // 5
+
+	r := h.run("start", "--actor", "agent", "3")
+	require.Equal(t, 0, r.code, r.stderr)
+	assert.Equal(t, "started 3: third\n", r.stdout)
+
+	t.Run("list puts tasks in progress first, marked", func(t *testing.T) {
+		require.Equal(t, 0, h.run("start", "2").code)
+		r := h.run("list")
+		require.Equal(t, 0, r.code, r.stderr)
+		assert.Equal(t, "proj\n  2  ◐ second\n  3  ◐ third\n  1  first\n  4  fourth\n", r.stdout)
+	})
+
+	t.Run("show", func(t *testing.T) {
+		r := h.run("show", "3")
+		require.Equal(t, 0, r.code, r.stderr)
+		assert.Contains(t, r.stdout, "\nstatus:  in progress (started by agent)\n")
+		assert.Contains(t, r.stdout, "\nstarted: ")
+		r = h.run("show", "1")
+		assert.Contains(t, r.stdout, "\nstatus:  pending\n")
+		assert.NotContains(t, r.stdout, "started:")
+	})
+
+	t.Run("--json", func(t *testing.T) {
+		r := h.run("--json", "list")
+		require.Equal(t, 0, r.code, r.stderr)
+		var list struct {
+			Tasks []struct {
+				Text      string  `json:"text"`
+				Status    string  `json:"status"`
+				StartedAt *string `json:"startedAt"`
+				StartedBy *string `json:"startedBy"`
+			} `json:"tasks"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(r.stdout), &list))
+		require.Len(t, list.Tasks, 4)
+		byText := map[string]int{}
+		for i, task := range list.Tasks {
+			byText[task.Text] = i
+		}
+		third := list.Tasks[byText["third"]]
+		assert.Equal(t, "in_progress", third.Status)
+		require.NotNil(t, third.StartedAt)
+		require.NotNil(t, third.StartedBy)
+		assert.Equal(t, "agent", *third.StartedBy)
+		first := list.Tasks[byText["first"]]
+		assert.Equal(t, "pending", first.Status)
+		assert.Nil(t, first.StartedAt)
+		assert.Nil(t, first.StartedBy)
+
+		r = h.run("--json", "stop", "2")
+		require.Equal(t, 0, r.code, r.stderr)
+		var stopped struct {
+			Tasks []map[string]any `json:"tasks"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(r.stdout), &stopped))
+		require.Len(t, stopped.Tasks, 1)
+		assert.Equal(t, "pending", stopped.Tasks[0]["status"])
+		assert.Nil(t, stopped.Tasks[0]["startedBy"])
+	})
+
+	t.Run("completion", func(t *testing.T) {
+		assert.Equal(t, []string{"1\tfirst", "2\tsecond", "4\tfourth"}, h.complete(t, "start", ""))
+		assert.Equal(t, []string{"3\tthird"}, h.complete(t, "stop", ""))
+		require.Equal(t, 0, h.run("done", "4").code)
+		assert.Equal(t, []string{"1\tfirst", "2\tsecond", "3\tthird"}, h.complete(t, "done", ""), "done offers pending and in progress")
+		assert.Equal(t, []string{"4\tfourth"}, h.complete(t, "undo", ""))
+		assert.Equal(t, []string{"5\tinbox task"}, h.complete(t, "start", "-i", ""))
+		assert.Empty(t, h.complete(t, "stop", "-e", "3", ""))
+	})
+
+	errorCases := []struct {
+		Name   string
+		Args   []string
+		Stderr string
+	}{
+		{Name: "start a done task", Args: []string{"start", "4"}, Stderr: "ndo: conflict: task 4 is done; undo it first"},
+		{Name: "stop a done task", Args: []string{"stop", "4"}, Stderr: "ndo: conflict: task 4 is done; undo it first"},
+		{Name: "inbox number from a repository", Args: []string{"start", "5"}, Stderr: "is not in this list"},
+		{Name: "no task", Args: []string{"stop"}, Stderr: "ndo: requires at least 1 arg"},
+		{Name: "one bad id of several", Args: []string{"start", "1", "4"}, Stderr: "task 4 is done"},
+	}
+	for i, tc := range errorCases {
+		t.Run(fmt.Sprintf("ERROR CASE %d: %s", i+1, tc.Name), func(t *testing.T) {
+			r := h.run(tc.Args...)
+			assert.Equal(t, 1, r.code)
+			assert.Contains(t, r.stderr, tc.Stderr)
+			assert.Empty(t, r.stdout)
+		})
+	}
+	r = h.run("show", "--json", "1")
+	assert.Contains(t, r.stdout, `"status": "pending"`, "a refused batch starts nothing")
+
+	t.Run("-i and -e reach the inbox number", func(t *testing.T) {
+		r := h.run("start", "-i", "5")
+		require.Equal(t, 0, r.code, r.stderr)
+		r = h.run("stop", "-e", "5")
+		require.Equal(t, 0, r.code, r.stderr)
+		assert.Equal(t, "stopped 5: inbox task\n", r.stdout)
+	})
+
+	t.Run("undo of a started task makes it pending", func(t *testing.T) {
+		require.Equal(t, 0, h.run("done", "3").code)
+		require.Equal(t, 0, h.run("undo", "3").code)
+		r := h.run("--json", "show", "3")
+		assert.Contains(t, r.stdout, `"status": "pending"`)
+		assert.Contains(t, r.stdout, `"startedBy": null`)
+	})
 }

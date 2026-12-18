@@ -3,6 +3,7 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -24,7 +25,13 @@ type taskView struct {
 	Description *string    `json:"description"`
 	Actor       string     `json:"actor"`
 	CreatedAt   time.Time  `json:"createdAt"`
-	DoneAt      *time.Time `json:"doneAt"` // null while pending
+	DoneAt      *time.Time `json:"doneAt"` // null until done
+	// StartedAt and StartedBy say who started the task and when; null
+	// unless it was started and not reopened since (kept once done).
+	StartedAt *time.Time `json:"startedAt"`
+	StartedBy *string    `json:"startedBy"`
+	// Status is pending, in_progress or done.
+	Status string `json:"status"`
 }
 
 type projectView struct {
@@ -102,11 +109,17 @@ func newTaskView(t domain.Task) taskView {
 		Text:        t.Text,
 		Description: optional(t.Description),
 		Actor:       string(t.Actor),
+		Status:      string(t.Status()),
 		CreatedAt:   t.CreatedAt.UTC(),
 	}
 	if t.IsDone() {
 		doneAt := t.DoneAt.UTC()
 		v.DoneAt = &doneAt
+	}
+	if !t.StartedAt.IsZero() {
+		startedAt := t.StartedAt.UTC()
+		v.StartedAt = &startedAt
+		v.StartedBy = optional(string(t.StartedBy))
 	}
 	return v
 }
@@ -170,20 +183,11 @@ func (a *app) warnf(format string, args ...any) {
 	fmt.Fprintf(a.deps.Stderr, "ndo: "+format+"\n", args...)
 }
 
-// taskLabel is how a single task is named in messages: its number, or the
-// start of its id when it has none.
-func taskLabel(t domain.Task) string {
-	if t.ShortID != 0 {
-		return strconv.Itoa(int(t.ShortID))
-	}
-	return string(t.ID[:8])
-}
-
 func (a *app) printTask(t domain.Task, verb string) error {
 	if a.flags.json {
 		return a.printJSON(singleTaskView{Task: newTaskView(t)})
 	}
-	a.printf("%s %s: %s%s\n", verb, taskLabel(t), taskTitle(t), taskTags(t))
+	a.printf("%s %s: %s%s\n", verb, t.Label(), taskTitle(t), taskTags(t))
 	return nil
 }
 
@@ -192,7 +196,7 @@ func (a *app) printTasks(tasks []domain.Task, verb string) error {
 		return a.printJSON(tasksView{Tasks: newTaskViews(tasks)})
 	}
 	for _, t := range tasks {
-		a.printf("%s %s: %s\n", verb, taskLabel(t), taskTitle(t))
+		a.printf("%s %s: %s\n", verb, t.Label(), taskTitle(t))
 	}
 	return nil
 }
@@ -238,7 +242,7 @@ func (a *app) printListText(result usecase.ListResult) {
 		for _, t := range g.Tasks {
 			width = max(width, len(strconv.Itoa(int(t.ShortID))))
 		}
-		for _, t := range g.Tasks {
+		for _, t := range inProgressFirst(g.Tasks) {
 			mark := ""
 			switch {
 			case t.IsDone():
@@ -246,7 +250,11 @@ func (a *app) printListText(result usecase.ListResult) {
 			case t.ShortID != 0:
 				mark = strconv.Itoa(int(t.ShortID))
 			}
-			a.printf("  %*s  %s%s\n", width, mark, taskTitle(t), taskTags(t))
+			started := ""
+			if t.Status() == domain.TaskStatus_InProgress {
+				started = inProgressMark
+			}
+			a.printf("  %*s  %s%s%s\n", width, mark, started, taskTitle(t), taskTags(t))
 		}
 	}
 	if len(result.Groups) == 0 {
@@ -262,13 +270,20 @@ func (a *app) printTaskDetail(shown usecase.ShowResult) error {
 	if a.flags.json {
 		return a.printJSON(singleTaskView{Task: newTaskView(t)})
 	}
-	label := taskLabel(t)
+	label := t.Label()
 	if t.IsDone() {
 		label = "✓"
 	}
-	status := "pending"
-	if t.IsDone() {
+	var status string
+	switch t.Status() {
+	case domain.TaskStatus_Pending:
+		status = "pending"
+	case domain.TaskStatus_InProgress:
+		status = fmt.Sprintf("in progress (started by %s)", t.StartedBy)
+	case domain.TaskStatus_Done:
 		status = "done"
+	default:
+		return fmt.Errorf("task %s: unknown status %q", t.ID, t.Status())
 	}
 	branch := "shared"
 	if !t.Branch.IsShared() {
@@ -286,6 +301,9 @@ func (a *app) printTaskDetail(shown usecase.ShowResult) error {
 	fmt.Fprintf(w, "branch:\t%s\n", branch)
 	fmt.Fprintf(w, "actor:\t%s\n", t.Actor)
 	fmt.Fprintf(w, "created:\t%s\n", t.CreatedAt.Local().Format(showTimeLayout))
+	if !t.StartedAt.IsZero() {
+		fmt.Fprintf(w, "started:\t%s\n", t.StartedAt.Local().Format(showTimeLayout))
+	}
 	if t.IsDone() {
 		fmt.Fprintf(w, "done:\t%s\n", t.DoneAt.Local().Format(showTimeLayout))
 	}
@@ -296,6 +314,28 @@ func (a *app) printTaskDetail(shown usecase.ShowResult) error {
 		a.printf("\n%s\n", t.Description)
 	}
 	return nil
+}
+
+// inProgressMark starts the title of a task in progress in `ndo list`.
+const inProgressMark = "◐ "
+
+// inProgressFirst puts the tasks in progress first, keeping the order
+// within each part.
+func inProgressFirst(tasks []domain.Task) []domain.Task {
+	sorted := slices.Clone(tasks)
+	slices.SortStableFunc(sorted, func(x, y domain.Task) int {
+		xStarted := x.Status() == domain.TaskStatus_InProgress
+		yStarted := y.Status() == domain.TaskStatus_InProgress
+		switch {
+		case xStarted && !yStarted:
+			return -1
+		case !xStarted && yStarted:
+			return 1
+		default:
+			return 0
+		}
+	})
+	return sorted
 }
 
 func groupTitle(g usecase.TaskGroup) string {

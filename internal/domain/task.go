@@ -2,6 +2,7 @@ package domain
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -58,11 +59,50 @@ type Task struct {
 	Description string
 	Actor       Actor
 	CreatedAt   time.Time
-	DoneAt      time.Time // zero while the task is pending
+	// StartedAt is when the task was started; zero unless it was started
+	// and not reopened since. StartedBy is who started it.
+	StartedAt time.Time
+	StartedBy Actor     // empty when StartedAt is zero
+	DoneAt    time.Time // zero while the task is not done
+}
+
+// TaskStatus is where a task stands. It is derived from DoneAt and
+// StartedAt, never stored; the values are part of the JSON output.
+type TaskStatus string
+
+const (
+	// TaskStatus_Pending is a task nobody has started.
+	TaskStatus_Pending TaskStatus = "pending"
+	// TaskStatus_InProgress is a started task that is not done.
+	TaskStatus_InProgress TaskStatus = "in_progress"
+	// TaskStatus_Done is a completed task.
+	TaskStatus_Done TaskStatus = "done"
+)
+
+// Status derives the task's status: done once DoneAt is set, otherwise in
+// progress once StartedAt is set, otherwise pending.
+func (t Task) Status() TaskStatus {
+	switch {
+	case t.IsDone():
+		return TaskStatus_Done
+	case !t.StartedAt.IsZero():
+		return TaskStatus_InProgress
+	default:
+		return TaskStatus_Pending
+	}
 }
 
 // IsDone reports whether the task has been completed.
 func (t Task) IsDone() bool { return !t.DoneAt.IsZero() }
+
+// Label names the task in messages: its number, or the start of its id when
+// it has none.
+func (t Task) Label() string {
+	if t.ShortID != 0 {
+		return strconv.Itoa(int(t.ShortID))
+	}
+	return string(t.ID[:8])
+}
 
 // HasDescription reports whether the task has a description.
 func (t Task) HasDescription() bool { return t.Description != "" }

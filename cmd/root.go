@@ -170,6 +170,8 @@ func newRootCmd(a *app) *cobra.Command {
 		newListCmd(a),
 		newShowCmd(a),
 		newUpdateCmd(a),
+		newStartCmd(a),
+		newStopCmd(a),
 		newDoneCmd(a),
 		newUndoCmd(a),
 		newRemoveCmd(a),

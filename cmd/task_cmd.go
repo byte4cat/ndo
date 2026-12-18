@@ -246,7 +246,7 @@ func newDoneCmd(a *app) *cobra.Command {
 		Use:               "done <id...>",
 		Short:             "Complete tasks (by number or id prefix)",
 		Args:              cobra.MinimumNArgs(1),
-		ValidArgsFunction: a.completeTasks(&f, usecase.CandidateStatus_Pending, taskArgs_Many),
+		ValidArgsFunction: a.completeTasks(&f, usecase.CandidateStatus_Open, taskArgs_Many),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			s, err := a.open(ctx)
@@ -290,6 +290,62 @@ func newUndoCmd(a *app) *cobra.Command {
 				return err
 			}
 			return a.printTasks(tasks, "reopened")
+		},
+	}
+	addRefFlags(cmd, &f)
+	return cmd
+}
+
+func newStartCmd(a *app) *cobra.Command {
+	var f refFlags
+	cmd := &cobra.Command{
+		Use:               "start <id...>",
+		Short:             "Mark tasks in progress",
+		Args:              cobra.MinimumNArgs(1),
+		ValidArgsFunction: a.completeTasks(&f, usecase.CandidateStatus_Pending, taskArgs_Many),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			s, err := a.open(ctx)
+			if err != nil {
+				return err
+			}
+			in, err := a.taskRefs(f, args)
+			if err != nil {
+				return err
+			}
+			tasks, err := s.Tasks.Start(ctx, in, s.cfg.Actor, a.deps.Now())
+			if err != nil {
+				return err
+			}
+			return a.printTasks(tasks, "started")
+		},
+	}
+	addRefFlags(cmd, &f)
+	return cmd
+}
+
+func newStopCmd(a *app) *cobra.Command {
+	var f refFlags
+	cmd := &cobra.Command{
+		Use:               "stop <id...>",
+		Short:             "Make tasks in progress pending again",
+		Args:              cobra.MinimumNArgs(1),
+		ValidArgsFunction: a.completeTasks(&f, usecase.CandidateStatus_InProgress, taskArgs_Many),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			s, err := a.open(ctx)
+			if err != nil {
+				return err
+			}
+			in, err := a.taskRefs(f, args)
+			if err != nil {
+				return err
+			}
+			tasks, err := s.Tasks.Stop(ctx, in)
+			if err != nil {
+				return err
+			}
+			return a.printTasks(tasks, "stopped")
 		},
 	}
 	addRefFlags(cmd, &f)

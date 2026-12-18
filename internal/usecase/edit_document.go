@@ -20,6 +20,7 @@ import (
 //	  - [ ] a checklist item of the description, not a task
 //
 //	## branch feature-x
+//	- [/] task in progress <!-- id:<uuid> -->
 //	- [x] completed task <!-- id:<uuid> -->
 //
 // The inbox has a single "## inbox" section.
@@ -114,7 +115,8 @@ func parseSection(header string, kind docKind) (section, error) {
 }
 
 const editHelp = `<!--
-  "- [ ] text" is pending, "- [x] text" is done.
+  "- [ ] text" is pending, "- [/] text" is in progress, "- [x] text" is done;
+  change the box to start, stop, complete or reopen a task.
   Delete a line to delete the task. Add a line without an id to add a task.
   Lines indented by two spaces under a task are its description;
   "- [ ]" there is a checklist item, not a task.
@@ -132,7 +134,7 @@ const descriptionIndent = "  "
 // docItem is one task line of the document and the description under it.
 type docItem struct {
 	ID          domain.TaskID // empty for a line the person added
-	Done        bool
+	Status      domain.TaskStatus
 	Branch      domain.Branch
 	Text        string
 	Description string // normalized
@@ -181,9 +183,9 @@ func renderDocument(layout docLayout, tasks []domain.Task) (string, error) {
 			if t.Branch != branch {
 				continue
 			}
-			box := " "
-			if t.IsDone() {
-				box = "x"
+			box, err := statusBox(t.Status())
+			if err != nil {
+				return "", err
 			}
 			fmt.Fprintf(&b, "- [%s] %s <!-- id:%s -->\n", box, t.Text, t.ID)
 			writeDescription(&b, t.Description)
@@ -326,14 +328,32 @@ func parseDocument(text string, kind docKind, known map[domain.TaskID]bool) ([]d
 	return items, nil
 }
 
+// statusBox is what goes in a task line's box: the Obsidian Tasks marks,
+// "/" for in progress.
+func statusBox(s domain.TaskStatus) (string, error) {
+	switch s {
+	case domain.TaskStatus_Pending:
+		return " ", nil
+	case domain.TaskStatus_InProgress:
+		return "/", nil
+	case domain.TaskStatus_Done:
+		return "x", nil
+	default:
+		return "", fmt.Errorf("unknown task status %q", s)
+	}
+}
+
 func parseItem(line string) (docItem, error) {
 	var item docItem
 	switch {
 	case strings.HasPrefix(line, "- [ ]"):
+		item.Status = domain.TaskStatus_Pending
+	case strings.HasPrefix(line, "- [/]"):
+		item.Status = domain.TaskStatus_InProgress
 	case strings.HasPrefix(line, "- [x]"), strings.HasPrefix(line, "- [X]"):
-		item.Done = true
+		item.Status = domain.TaskStatus_Done
 	default:
-		return docItem{}, fmt.Errorf("expected \"- [ ] text\" or \"- [x] text\", got %q", line)
+		return docItem{}, fmt.Errorf("expected \"- [ ] text\", \"- [/] text\" or \"- [x] text\", got %q", line)
 	}
 	rest := line[len("- [ ]"):]
 	if m := idMarker.FindStringSubmatchIndex(rest); m != nil {

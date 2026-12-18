@@ -12,7 +12,7 @@ Needs Go and `git`. The database is pure-Go SQLite (no cgo).
 
 ### Shell completion
 
-Tab completes task numbers (shown with their titles) for `show`, `update`, `edit`, `done`, `undo` and `rm`, branches for `branch share/drop`, and project ids for `project relink`. Completion only reads the database, never renumbers, and offers nothing before the database exists.
+Tab completes task numbers (shown with their titles) for `show`, `update`, `edit`, `start`, `stop`, `done`, `undo` and `rm` (each offers only the tasks it applies to), branches for `branch share/drop`, and project ids for `project relink`. Completion only reads the database, never renumbers, and offers nothing before the database exists.
 
 ```sh
 # zsh: put _ndo in a folder on $fpath (compinit must be loaded)
@@ -37,6 +37,8 @@ ndo add -m "- [ ] tests" ship v1  # with a description (Markdown: background, ac
 ndo show 3                        # the whole task, description included
 ndo update 3 -t "ship v1.0"       # change the title; -m changes the description, -m "" removes it
 ndo                               # = ndo list
+ndo start 3                       # mark in progress; several ids may be given
+ndo stop 3                        # back to pending
 ndo done 3                        # complete; several ids may be given
 ndo undo 3
 ndo rm 3
@@ -50,7 +52,8 @@ ndo edit 3                        # edit one task's title and description
 | `ndo list` (`ls`) | Pending tasks of the current project that are shared or on the current branch; the inbox outside a repository. `-a` every branch, `-d` include completed, `-i` the inbox, `-e` every project plus the inbox. A task with a description is marked ` ≡` after its title. |
 | `ndo show <id>` | Prints one task: title, id, list (project name or inbox), status, branch, creator, created and completed times, and the whole description. Numbers reach the same tasks as for `done` (`-a`, `-i`, `-e`). |
 | `ndo update <id> [-t/--title <text>] [-m/--description <text>]` | Changes the title or the description of any task, whoever created it; at least one flag is required, and `-m ""` removes the description. Numbers reach the same tasks as for `done` (`-a`, `-i`, `-e`). |
-| `ndo done/undo/remove(rm) <id...>` | If any id does not match, nothing is changed. A number only reaches the tasks `ndo list` with the same flags shows (`-a` every branch, `-e` every project and the inbox), so a number read off one list cannot change a task you cannot see; a UUID prefix reaches any task. `-i/--inbox` refuses anything outside the inbox, by number or UUID. |
+| `ndo start <id...>` / `ndo stop <id...>` | `start` marks pending tasks in progress, recording who (`--actor`) and when; `stop` makes them pending again and forgets that. Starting a task in progress or stopping a pending one changes nothing; a done task is refused (`task N is done; undo it first`). Any number of tasks may be in progress. `done` completes pending and in-progress tasks alike and keeps who started it; `undo` makes a done task pending, not started. In `ndo list` tasks in progress come first, their title marked `◐ `. |
+| `ndo start/stop/done/undo/remove(rm) <id...>` | If any id does not match, nothing is changed. A number only reaches the tasks `ndo list` with the same flags shows (`-a` every branch, `-e` every project and the inbox), so a number read off one list cannot change a task you cannot see; a UUID prefix reaches any task. `-i/--inbox` refuses anything outside the inbox, by number or UUID. |
 | `ndo edit [id]` | Without an id, the list, with the same scope as `list` (`-a`, `-d`, `-i`). With an id, only that task (see below); numbers reach the same tasks as for `show` (`-a`, `-i`, `-e`), and `-d` is refused. |
 | `ndo projects` | Every project (short id, name, pending count, remote, path) and the inbox's pending count. |
 | `ndo project split` | A fork shares its root commit with upstream; run this in the fork's checkout to make it a new, empty project. |
@@ -76,6 +79,7 @@ Global flags: `--json` (for programs) and `--actor human|agent`. `ndo --skill` p
 
 ## shared
 - [ ] pending <!-- id:… -->
+- [/] in progress <!-- id:… -->
 - [x] completed <!-- id:… -->
 - [ ] ship v1 <!-- id:… -->
   Background and acceptance criteria.
@@ -89,7 +93,8 @@ Global flags: `--json` (for programs) and `--actor human|agent`. `ndo --skill` p
 
 - Delete a line to delete the task; a new line without an id adds a task; move a line to another section to change its branch; add your own `## branch <name>` section if needed. The inbox has a single `## inbox` section. `<!-- -->` comments and `# ` titles are ignored.
 - The lines under a task that are indented (by two spaces) are its description, up to the next line that is not indented; blank lines between them stay part of it. A `- [ ]` there is a checklist item of the description, not a task. Write indented lines under a new task to give it a description, delete them to remove it.
-- Only the fields you changed (text, description, done, branch) are written back: if an agent completes a task while the editor is open, saving does not make it pending again. Tasks someone else deleted meanwhile are skipped and reported.
+- `[ ]` is pending, `[/]` in progress (as in Obsidian Tasks), `[x]` done. Changing a box starts, stops, completes or reopens the task, as `start`, `stop`, `done` and `undo` would, by you; `[x]` to `[/]` reopens and starts it.
+- Only the fields you changed (text, description, status, branch) are written back: if an agent completes or starts a task while the editor is open, saving does not undo that. Tasks someone else deleted meanwhile are skipped and reported.
 - If the file is malformed nothing is changed; your edits stay in the temporary file, whose path the error gives.
 - `$VISUAL` / `$EDITOR` may carry arguments (e.g. `code --wait`); they are split on spaces, quoting is not supported.
 
@@ -148,7 +153,10 @@ Fields are only ever added, never renamed or removed. Times are RFC 3339 in UTC.
       "description": "Markdown, or null when there is none",
       "actor": "human | agent",
       "createdAt": "2026-12-17T09:00:00Z",
-      "doneAt": null
+      "doneAt": null,
+      "startedAt": "2026-12-17T09:05:00Z, or null when not started",
+      "startedBy": "human | agent, or null when not started",
+      "status": "pending | in_progress | done"
     }
   ],
   "projects": [{ "id": "…", "name": "…", "rootCommit": "… or null", "remoteUrl": "… or null", "path": "…" }],
@@ -170,7 +178,7 @@ Fields are only ever added, never renamed or removed. Times are RFC 3339 in UTC.
 |---|---|
 | `list` | `{tasks, projects, staleBranches, scope, currentProject, currentBranch}` |
 | `add` / `show` / `update` / `edit <id>` | `{task}` (for `edit <id>` without changes, the task as it was) |
-| `done` / `undo` / `remove` / `branch share` / `branch drop` | `{tasks}` (the tasks affected) |
+| `start` / `stop` / `done` / `undo` / `remove` / `branch share` / `branch drop` | `{tasks}` (the tasks affected) |
 | `edit` | `{added, updated, removed, skipped}` |
 | `projects` | `{projects: [... + pendingCount], inboxPendingCount}` |
 | `project relink` | `{project, mergedProject, movedTasks, linkedByConfig}` |

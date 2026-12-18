@@ -30,7 +30,7 @@ ndo list --json -d       # include completed tasks
 ndo list --json -i       # the personal inbox
 ```
 
-`list --json` returns `{tasks, projects, staleBranches, scope, currentProject, currentBranch}`. Each task has `id`, `projectId` (null for the inbox), `branch` (null when shared), `text` (the title), `description` (Markdown, null when there is none), `actor` (`human` or `agent`), `createdAt`, `doneAt` (null while pending).
+`list --json` returns `{tasks, projects, staleBranches, scope, currentProject, currentBranch}`. Each task has `id`, `projectId` (null for the inbox), `branch` (null when shared), `text` (the title), `description` (Markdown, null when there is none), `actor` (`human` or `agent`), `createdAt`, `doneAt` (null until done), `status` (`pending`, `in_progress` or `done`), `startedAt` and `startedBy` (`human` or `agent`; null unless the task was started).
 
 `ndo show --json <uuid>` returns `{task}`, the same task fields, for one task.
 
@@ -50,6 +50,8 @@ ndo add --json --actor agent -i -- "text"     # the personal inbox
 ndo add --json --actor agent -m "description" -- "title"
 ndo update --json --actor agent <uuid> -t "new title"
 ndo update --json --actor agent <uuid> -m "new description"   # -m "" removes it
+ndo start --json --actor agent <uuid>...      # mark in progress
+ndo stop --json --actor agent <uuid>...       # back to pending
 ndo done --json --actor agent <uuid>...
 ndo undo --json --actor agent <uuid>...
 ndo remove --json --actor agent <uuid>...
@@ -61,9 +63,15 @@ ndo remove --json --actor agent <uuid>...
 - Add shared items on the repository's default branch, and branch-only items for work that belongs to a feature branch.
 - Completing or reopening any item is fine, including items a person created.
 - **Before removing an item whose `actor` is `human`, ask the user and wait for a yes.** Remove your own items freely. Prefer `done` over `remove` for finished work.
-- `done`, `undo` and `remove` accept several UUIDs; if any does not match, nothing changes. Add `-i` to refuse anything outside the inbox.
+- `start` refuses a done task (`undo` it first). `undo` makes a task pending, not started.
+- `start`, `stop`, `done`, `undo` and `remove` accept several UUIDs; if any does not match, nothing changes. Add `-i` to refuse anything outside the inbox.
 
 ## Working with the list
 
-- Read the list before starting new work, add the items you and the user agree to do, and mark each done when it is finished.
+- Read the list before starting new work.
+- Everything the user asks you to do goes on the list before you do it: `add` it, `start` it, then work on it. That includes small requests made along the way and things asked "while you're at it".
+- Only replies that are purely information need no item: answering a question, explaining, reading files or looking things up, without acting. Anything that makes something happen, here or on a remote machine, needs one: editing files, starting or restarting a service, deploying, sending a message, git operations, running a command that changes state. When unsure, add it.
+- Things you notice along the way but will not do now also go on the list, so they are not forgotten.
+- `start` each item when you begin it. Several items may be in progress at once, for example work done in parallel or handed to a subagent. As soon as an item is no longer being worked on, `done` it if it is finished or `stop` it if it is not; never leave it in progress.
+- Do not `stop` an item someone else started (a person, or another agent session: see `startedBy` and whether you started it) unless the user asks.
 - Do not touch branches' tasks with `ndo branch share` / `ndo branch drop`, or projects with `ndo project split` / `relink`, unless the user asks.

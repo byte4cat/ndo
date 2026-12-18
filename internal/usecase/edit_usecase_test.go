@@ -566,3 +566,104 @@ func TestEditUsecase_EditTask(t *testing.T) {
 		}
 	})
 }
+
+func TestEditUsecase_Edit_InProgress(t *testing.T) {
+	ctx := context.Background()
+	byID := func(task domain.Task) usecase.TaskRefs {
+		return usecase.TaskRefs{Refs: []string{string(task.ID)}, Scope: usecase.ListScope_Everywhere}
+	}
+	setBox := func(t *testing.T, doc, text, box string) string {
+		t.Helper()
+		line := lineOf(t, doc, text)
+		return strings.Replace(doc, line, "- ["+box+"]"+line[len("- [ ]"):], 1)
+	}
+
+	t.Run("an in-progress task is rendered with [/]", func(t *testing.T) {
+		f := newEditFixture(t)
+		task := add(t, f.s, f.clock, f.repo, usecase.AddTarget_Default, "working")
+		_, err := f.s.Tasks.Start(ctx, byID(task), domain.Actor_Agent, f.clock.Now())
+		require.NoError(t, err)
+		var seen string
+		result, err := f.edit(t, usecase.EditInput{}, func(doc string) string { seen = doc; return doc })
+		require.NoError(t, err)
+		assert.Contains(t, seen, "- [/] working <!--")
+		assert.Contains(t, seen, `"- [/] text" is in progress`, "the help explains [/]")
+		assert.True(t, result.IsEmpty())
+		assert.Equal(t, domain.Actor_Agent, f.get(t, task.ID).StartedBy)
+	})
+
+	testCases := []struct {
+		Name      string
+		From      domain.TaskStatus
+		Box       string
+		Expected  domain.TaskStatus
+		StartedBy domain.Actor // expected; empty when not started
+	}{
+		{Name: "[ ] to [/] starts it", From: domain.TaskStatus_Pending, Box: "/", Expected: domain.TaskStatus_InProgress, StartedBy: domain.Actor_Human},
+		{Name: "[/] to [ ] stops it", From: domain.TaskStatus_InProgress, Box: " ", Expected: domain.TaskStatus_Pending},
+		{Name: "[/] to [x] completes it, keeping who started it", From: domain.TaskStatus_InProgress, Box: "x", Expected: domain.TaskStatus_Done, StartedBy: domain.Actor_Agent},
+		{Name: "[x] to [ ] reopens it, not started", From: domain.TaskStatus_Done, Box: " ", Expected: domain.TaskStatus_Pending},
+		{Name: "[x] to [/] reopens and starts it", From: domain.TaskStatus_Done, Box: "/", Expected: domain.TaskStatus_InProgress, StartedBy: domain.Actor_Human},
+		{Name: "[ ] to [x] completes it", From: domain.TaskStatus_Pending, Box: "x", Expected: domain.TaskStatus_Done},
+	}
+	for i, tc := range testCases {
+		t.Run(fmt.Sprintf("CASE %d: %s", i+1, tc.Name), func(t *testing.T) {
+			f := newEditFixture(t)
+			task := add(t, f.s, f.clock, f.repo, usecase.AddTarget_Default, "task")
+			switch tc.From {
+			case domain.TaskStatus_Pending:
+			case domain.TaskStatus_InProgress:
+				_, err := f.s.Tasks.Start(ctx, byID(task), domain.Actor_Agent, f.clock.Now())
+				require.NoError(t, err)
+			case domain.TaskStatus_Done:
+				_, err := f.s.Tasks.Start(ctx, byID(task), domain.Actor_Agent, f.clock.Now())
+				require.NoError(t, err)
+				_, err = f.s.Tasks.Done(ctx, byID(task), f.clock.Now())
+				require.NoError(t, err)
+			}
+			result, err := f.edit(t, usecase.EditInput{IncludeDone: true}, func(doc string) string {
+				return setBox(t, doc, "task", tc.Box)
+			})
+			require.NoError(t, err)
+			require.Len(t, result.Updated, 1)
+			got := f.get(t, task.ID)
+			assert.Equal(t, tc.Expected, got.Status())
+			assert.Equal(t, tc.StartedBy, got.StartedBy)
+			assert.Equal(t, tc.StartedBy == "", got.StartedAt.IsZero())
+		})
+	}
+
+	t.Run("a new [/] line is a task in progress", func(t *testing.T) {
+		f := newEditFixture(t)
+		result, err := f.edit(t, usecase.EditInput{}, func(doc string) string {
+			return strings.Replace(doc, "## shared\n", "## shared\n- [/] doing now\n", 1)
+		})
+		require.NoError(t, err)
+		require.Len(t, result.Added, 1)
+		added := f.get(t, result.Added[0].ID)
+		assert.Equal(t, domain.TaskStatus_InProgress, added.Status())
+		assert.Equal(t, domain.Actor_Human, added.StartedBy)
+		assert.NotZero(t, added.ShortID)
+	})
+
+	t.Run("an agent starts a task while the editor is open", func(t *testing.T) {
+		f := newEditFixture(t)
+		untouched := add(t, f.s, f.clock, f.repo, usecase.AddTarget_Default, "agent starts me")
+		reworded := add(t, f.s, f.clock, f.repo, usecase.AddTarget_Default, "agent starts me too")
+		_, err := f.edit(t, usecase.EditInput{}, func(doc string) string {
+			_, err := f.s.Tasks.Start(ctx, usecase.TaskRefs{
+				Refs: []string{string(untouched.ID), string(reworded.ID)}, Scope: usecase.ListScope_Everywhere,
+			}, domain.Actor_Agent, f.clock.Now())
+			require.NoError(t, err)
+			// The person still sees "[ ]" and only rewords the second task.
+			return strings.Replace(doc, "] agent starts me too <!--", "] reworded <!--", 1)
+		})
+		require.NoError(t, err)
+		for _, task := range []domain.Task{untouched, reworded} {
+			got := f.get(t, task.ID)
+			assert.Equal(t, domain.TaskStatus_InProgress, got.Status(), got.Text)
+			assert.Equal(t, domain.Actor_Agent, got.StartedBy, got.Text)
+		}
+		assert.Equal(t, "reworded", f.get(t, reworded.ID).Text)
+	})
+}

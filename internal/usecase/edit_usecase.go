@@ -301,7 +301,7 @@ func (u *EditUsecase) apply(
 				}
 				continue
 			}
-			if err := u.update(ctx, orig, item, in.Now, &result); err != nil {
+			if err := u.update(ctx, orig, item, in.Actor, in.Now, &result); err != nil {
 				return err
 			}
 		}
@@ -344,12 +344,20 @@ func (u *EditUsecase) remove(ctx context.Context, orig domain.Task, result *Edit
 }
 
 // update writes the fields the person changed onto the task as it is now.
-func (u *EditUsecase) update(ctx context.Context, orig domain.Task, item docItem, now time.Time, result *EditResult) error {
+// A changed box moves the task like start, stop, done and undo, by actor.
+func (u *EditUsecase) update(
+	ctx context.Context,
+	orig domain.Task,
+	item docItem,
+	actor domain.Actor,
+	now time.Time,
+	result *EditResult,
+) error {
 	textChanged := item.Text != orig.Text
-	doneChanged := item.Done != orig.IsDone()
+	statusChanged := item.Status != orig.Status()
 	branchChanged := item.Branch != orig.Branch
 	descriptionChanged := item.Description != orig.Description
-	if !textChanged && !doneChanged && !branchChanged && !descriptionChanged {
+	if !textChanged && !statusChanged && !branchChanged && !descriptionChanged {
 		return nil
 	}
 	current, err := u.tasks.Get(ctx, orig.ID)
@@ -370,12 +378,8 @@ func (u *EditUsecase) update(ctx context.Context, orig domain.Task, item docItem
 	if descriptionChanged {
 		changed.Description = item.Description
 	}
-	if doneChanged {
-		if item.Done {
-			if !changed.IsDone() {
-				changed.DoneAt = now
-			}
-		} else if changed, err = reopen(ctx, u.tasks, changed); err != nil {
+	if statusChanged {
+		if changed, err = moveTo(ctx, u.tasks, changed, item.Status, actor, now); err != nil {
 			return err
 		}
 	}
@@ -409,9 +413,16 @@ func (u *EditUsecase) create(
 		Actor:       actor,
 		CreatedAt:   createdAt,
 	}
-	if item.Done {
+	switch item.Status {
+	case domain.TaskStatus_Done:
 		task.DoneAt = createdAt
-	} else {
+	case domain.TaskStatus_InProgress:
+		task.StartedAt, task.StartedBy = createdAt, actor
+	case domain.TaskStatus_Pending:
+	default:
+		return domain.Task{}, fmt.Errorf("unknown task status %q", item.Status)
+	}
+	if !task.IsDone() {
 		shortID, err := nextShortID(ctx, u.tasks)
 		if err != nil {
 			return domain.Task{}, err

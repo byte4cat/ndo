@@ -638,3 +638,150 @@ func TestTaskUsecase_Add_TitleIsOneLine(t *testing.T) {
 		assert.Len(t, after, len(before))
 	})
 }
+
+func TestTaskUsecase_StartStop(t *testing.T) {
+	ctx := context.Background()
+	s := testutil.NewServices(t, testutil.DBPath(t), &testutil.FakeEditor{})
+	clock := testutil.NewClock()
+	dir := t.TempDir()
+	byID := func(task domain.Task) usecase.TaskRefs {
+		return usecase.TaskRefs{Dir: dir, Refs: []string{string(task.ID)}}
+	}
+	get := func(t *testing.T, task domain.Task) domain.Task {
+		t.Helper()
+		got, err := s.TaskRepo.Get(ctx, task.ID)
+		require.NoError(t, err)
+		return got
+	}
+
+	task := add(t, s, clock, dir, usecase.AddTarget_Inbox, "work")
+	assert.Equal(t, domain.TaskStatus_Pending, task.Status())
+
+	startedAt := clock.Now()
+	started, err := s.Tasks.Start(ctx, byID(task), domain.Actor_Agent, startedAt)
+	require.NoError(t, err)
+	require.Len(t, started, 1)
+	got := get(t, task)
+	assert.Equal(t, domain.TaskStatus_InProgress, got.Status())
+	assert.Equal(t, startedAt.UTC(), got.StartedAt)
+	assert.Equal(t, domain.Actor_Agent, got.StartedBy)
+	assert.Equal(t, got, started[0])
+
+	t.Run("start again changes nothing", func(t *testing.T) {
+		_, err := s.Tasks.Start(ctx, byID(task), domain.Actor_Human, clock.Now())
+		require.NoError(t, err)
+		assert.Equal(t, got, get(t, task))
+	})
+
+	t.Run("stop makes it pending and forgets who started it", func(t *testing.T) {
+		_, err := s.Tasks.Stop(ctx, byID(task))
+		require.NoError(t, err)
+		stopped := get(t, task)
+		assert.Equal(t, domain.TaskStatus_Pending, stopped.Status())
+		assert.True(t, stopped.StartedAt.IsZero())
+		assert.Empty(t, stopped.StartedBy)
+		_, err = s.Tasks.Stop(ctx, byID(task))
+		require.NoError(t, err, "stopping a pending task changes nothing")
+		assert.Equal(t, stopped, get(t, task))
+	})
+
+	t.Run("done keeps who started it; undo clears it", func(t *testing.T) {
+		_, err := s.Tasks.Start(ctx, byID(task), domain.Actor_Agent, clock.Now())
+		require.NoError(t, err)
+		_, err = s.Tasks.Done(ctx, byID(task), clock.Now())
+		require.NoError(t, err)
+		done := get(t, task)
+		assert.Equal(t, domain.TaskStatus_Done, done.Status())
+		assert.False(t, done.StartedAt.IsZero())
+		assert.Equal(t, domain.Actor_Agent, done.StartedBy)
+
+		_, err = s.Tasks.Undo(ctx, byID(task))
+		require.NoError(t, err)
+		reopened := get(t, task)
+		assert.Equal(t, domain.TaskStatus_Pending, reopened.Status())
+		assert.True(t, reopened.StartedAt.IsZero())
+		assert.Empty(t, reopened.StartedBy)
+	})
+
+	t.Run("done pending task goes straight to done", func(t *testing.T) {
+		other := add(t, s, clock, dir, usecase.AddTarget_Inbox, "skip ahead")
+		_, err := s.Tasks.Done(ctx, byID(other), clock.Now())
+		require.NoError(t, err)
+		assert.Equal(t, domain.TaskStatus_Done, get(t, other).Status())
+	})
+
+	t.Run("a done task cannot be started or stopped", func(t *testing.T) {
+		done := add(t, s, clock, dir, usecase.AddTarget_Inbox, "finished")
+		_, err := s.Tasks.Done(ctx, byID(done), clock.Now())
+		require.NoError(t, err)
+		before := get(t, done)
+		for name, run := range map[string]func() error{
+			"start": func() error { _, err := s.Tasks.Start(ctx, byID(done), domain.Actor_Human, clock.Now()); return err },
+			"stop":  func() error { _, err := s.Tasks.Stop(ctx, byID(done)); return err },
+		} {
+			err := run()
+			assert.ErrorIs(t, err, domain.ErrConflict, name)
+			assert.ErrorContains(t, err, fmt.Sprintf("task %d is done; undo it first", before.ShortID), name)
+			assert.Equal(t, before, get(t, done), name)
+		}
+	})
+
+	t.Run("several tasks: all or nothing, every refusal reported", func(t *testing.T) {
+		a := add(t, s, clock, dir, usecase.AddTarget_Inbox, "a")
+		b := add(t, s, clock, dir, usecase.AddTarget_Inbox, "b")
+		c := add(t, s, clock, dir, usecase.AddTarget_Inbox, "c")
+		for _, done := range []domain.Task{b, c} {
+			_, err := s.Tasks.Done(ctx, byID(done), clock.Now())
+			require.NoError(t, err)
+		}
+		refs := usecase.TaskRefs{Dir: dir, Refs: []string{string(a.ID), string(b.ID), string(c.ID)}}
+		_, err := s.Tasks.Start(ctx, refs, domain.Actor_Human, clock.Now())
+		require.ErrorIs(t, err, domain.ErrConflict)
+		assert.ErrorContains(t, err, "task "+strconv.Itoa(int(b.ShortID))+" is done")
+		assert.ErrorContains(t, err, "task "+strconv.Itoa(int(c.ShortID))+" is done")
+		assert.Equal(t, domain.TaskStatus_Pending, get(t, a).Status(), "the startable task is not started either")
+
+		_, err = s.Tasks.Start(ctx, usecase.TaskRefs{Dir: dir, Refs: []string{string(a.ID), "ffff0000"}}, domain.Actor_Human, clock.Now())
+		assert.ErrorIs(t, err, domain.ErrTaskNotFound)
+		assert.Equal(t, domain.TaskStatus_Pending, get(t, a).Status())
+	})
+}
+
+func TestTaskUsecase_StartStop_Reach(t *testing.T) {
+	ctx := context.Background()
+	s := testutil.NewServices(t, testutil.DBPath(t), &testutil.FakeEditor{})
+	clock := testutil.NewClock()
+	repo := testutil.NewRepoWithCommit(t, "proj")
+	inProject := add(t, s, clock, repo, usecase.AddTarget_Default, "in project")
+	inInbox := add(t, s, clock, repo, usecase.AddTarget_Inbox, "in inbox")
+	number := func(task domain.Task) string { return strconv.Itoa(int(task.ShortID)) }
+
+	testCases := []struct {
+		Name string
+		Refs usecase.TaskRefs
+		Err  error
+	}{
+		{Name: "number on the list", Refs: usecase.TaskRefs{Dir: repo, Refs: []string{number(inProject)}}},
+		{Name: "inbox number from the repository", Refs: usecase.TaskRefs{Dir: repo, Refs: []string{number(inInbox)}}, Err: domain.ErrTaskNotFound},
+		{Name: "inbox number with -i", Refs: usecase.TaskRefs{Dir: repo, Refs: []string{number(inInbox)}, Scope: usecase.ListScope_Inbox}},
+		{Name: "inbox number with -e", Refs: usecase.TaskRefs{Dir: repo, Refs: []string{number(inInbox)}, Scope: usecase.ListScope_Everywhere}},
+		{Name: "uuid reaches any list", Refs: usecase.TaskRefs{Dir: repo, Refs: []string{string(inInbox.ID)}}},
+		{Name: "-i refuses a project task", Refs: usecase.TaskRefs{Dir: repo, Refs: []string{string(inProject.ID)}, Scope: usecase.ListScope_Inbox}, Err: domain.ErrTaskNotFound},
+	}
+	for i, tc := range testCases {
+		t.Run(fmt.Sprintf("CASE %d: %s", i+1, tc.Name), func(t *testing.T) {
+			_, err := s.Tasks.Start(ctx, tc.Refs, domain.Actor_Human, clock.Now())
+			if tc.Err != nil {
+				assert.ErrorIs(t, err, tc.Err)
+			} else {
+				assert.NoError(t, err)
+			}
+			_, err = s.Tasks.Stop(ctx, tc.Refs)
+			if tc.Err != nil {
+				assert.ErrorIs(t, err, tc.Err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}

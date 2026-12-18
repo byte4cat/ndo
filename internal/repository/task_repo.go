@@ -19,14 +19,15 @@ func NewTaskRepository(s *Store) domain.TaskRepository {
 	return &taskRepository{db: s.db}
 }
 
-const taskColumns = "id, short_id, project_id, branch, text, description, actor, created_at, done_at"
+const taskColumns = "id, short_id, project_id, branch, text, description, actor, created_at, started_at, started_by, done_at"
 
 // Create implements domain.TaskRepository.
 func (r *taskRepository) Create(ctx context.Context, task domain.Task) error {
 	_, err := conn(ctx, r.db).ExecContext(ctx,
-		"INSERT INTO tasks ("+taskColumns+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		"INSERT INTO tasks ("+taskColumns+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 		string(task.ID), nullShortID(task.ShortID), nullString(string(task.ProjectID)), nullString(string(task.Branch)),
-		task.Text, nullString(task.Description), string(task.Actor), formatTime(task.CreatedAt), formatOptionalTime(task.DoneAt))
+		task.Text, nullString(task.Description), string(task.Actor), formatTime(task.CreatedAt),
+		formatOptionalTime(task.StartedAt), nullString(string(task.StartedBy)), formatOptionalTime(task.DoneAt))
 	if err != nil {
 		return fmt.Errorf("insert task %s: %w", task.ID, err)
 	}
@@ -98,9 +99,11 @@ func (r *taskRepository) List(ctx context.Context, query domain.TaskQuery) ([]do
 func (r *taskRepository) Update(ctx context.Context, task domain.Task) error {
 	res, err := conn(ctx, r.db).ExecContext(ctx,
 		`UPDATE tasks SET short_id = ?, project_id = ?, branch = ?, text = ?, description = ?, actor = ?,
-		 created_at = ?, done_at = ? WHERE id = ?`,
+		 created_at = ?, started_at = ?, started_by = ?, done_at = ? WHERE id = ?`,
 		nullShortID(task.ShortID), nullString(string(task.ProjectID)), nullString(string(task.Branch)),
-		task.Text, nullString(task.Description), string(task.Actor), formatTime(task.CreatedAt), formatOptionalTime(task.DoneAt), string(task.ID))
+		task.Text, nullString(task.Description), string(task.Actor), formatTime(task.CreatedAt),
+		formatOptionalTime(task.StartedAt), nullString(string(task.StartedBy)), formatOptionalTime(task.DoneAt),
+		string(task.ID))
 	if err != nil {
 		return fmt.Errorf("update task %s: %w", task.ID, err)
 	}
@@ -238,8 +241,10 @@ func scanTask(s scanner) (domain.Task, error) {
 		shortID                        sql.NullInt64
 		projectID, branch, doneAtValue sql.NullString
 		description                    sql.NullString
+		startedAtValue, startedBy      sql.NullString
 	)
-	err := s.Scan(&id, &shortID, &projectID, &branch, &text, &description, &actor, &createdAt, &doneAtValue)
+	err := s.Scan(&id, &shortID, &projectID, &branch, &text, &description, &actor, &createdAt,
+		&startedAtValue, &startedBy, &doneAtValue)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.Task{}, domain.ErrNotFound
 	}
@@ -258,6 +263,16 @@ func scanTask(s scanner) (domain.Task, error) {
 	if err != nil {
 		return domain.Task{}, fmt.Errorf("task %s: %w", id, err)
 	}
+	startedAt, err := parseOptionalTime(startedAtValue)
+	if err != nil {
+		return domain.Task{}, fmt.Errorf("task %s: %w", id, err)
+	}
+	var starter domain.Actor
+	if startedBy.Valid {
+		if starter, err = domain.ParseActor(startedBy.String); err != nil {
+			return domain.Task{}, fmt.Errorf("task %s: started by: %w", id, err)
+		}
+	}
 	return domain.Task{
 		ID:          domain.TaskID(id),
 		ShortID:     domain.ShortID(shortID.Int64),
@@ -267,6 +282,8 @@ func scanTask(s scanner) (domain.Task, error) {
 		Description: description.String,
 		Actor:       parsedActor,
 		CreatedAt:   created,
+		StartedAt:   startedAt,
+		StartedBy:   starter,
 		DoneAt:      doneAt,
 	}, nil
 }

@@ -180,6 +180,7 @@ func TestBackupper_Backup(t *testing.T) {
 const (
 	migrationInitSchema     = 20261217150726
 	migrationAddDescription = 20261218040117
+	migrationAddStarted     = 20261218045115
 )
 
 // migrateTo brings the database at path to version, up or down, with the
@@ -305,5 +306,60 @@ func TestStore_OpenReadOnly(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "existing", got.Text)
 		assert.Error(t, repo.Create(ctx, newTask(t, testutil.NewClock(), 2, "refused")))
+	})
+}
+
+func TestStore_Migrations_AddStarted(t *testing.T) {
+	ctx := context.Background()
+	path := testutil.DBPath(t)
+	migrateTo(t, path, migrationAddDescription)
+
+	db, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `INSERT INTO tasks (id, short_id, text, description, actor, created_at, done_at) VALUES
+		('11111111-0000-4000-8000-000000000000', 1, 'pending', 'body', 'human', '2026-12-17T09:00:00.000000000Z', NULL),
+		('22222222-0000-4000-8000-000000000000', NULL, 'done', NULL, 'agent', '2026-12-17T09:00:01.000000000Z',
+		 '2026-12-17T09:00:02.000000000Z')`)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	store, err := repository.Open(ctx, path)
+	require.NoError(t, err)
+	repo := repository.NewTaskRepository(store)
+	pending, err := repo.Get(ctx, "11111111-0000-4000-8000-000000000000")
+	require.NoError(t, err)
+	assert.Equal(t, "body", pending.Description)
+	assert.Equal(t, domain.TaskStatus_Pending, pending.Status())
+	done, err := repo.Get(ctx, "22222222-0000-4000-8000-000000000000")
+	require.NoError(t, err)
+	assert.Equal(t, domain.TaskStatus_Done, done.Status())
+	assert.True(t, done.StartedAt.IsZero())
+
+	pending.StartedAt, pending.StartedBy = testutil.NewClock().Now(), domain.Actor_Agent
+	require.NoError(t, repo.Update(ctx, pending))
+	got, err := repo.Get(ctx, pending.ID)
+	require.NoError(t, err)
+	assert.Equal(t, pending.StartedAt.UTC(), got.StartedAt)
+	assert.Equal(t, domain.Actor_Agent, got.StartedBy)
+	assert.Equal(t, domain.TaskStatus_InProgress, got.Status())
+	require.NoError(t, store.Close())
+
+	t.Run("down keeps the tasks", func(t *testing.T) {
+		migrateTo(t, path, migrationAddDescription)
+		db, err := sql.Open("sqlite", path)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		var n int
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tasks").Scan(&n))
+		assert.Equal(t, 2, n)
+		migrateTo(t, path, migrationAddStarted)
+	})
+
+	t.Run("started_by only takes known actors", func(t *testing.T) {
+		db, err := sql.Open("sqlite", path)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		_, err = db.ExecContext(ctx, "UPDATE tasks SET started_by = 'robot' WHERE short_id = 1")
+		assert.Error(t, err)
 	})
 }
